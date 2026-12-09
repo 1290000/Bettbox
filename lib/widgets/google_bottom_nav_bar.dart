@@ -207,6 +207,13 @@ class _GoogleBottomNavBarState extends ConsumerState<GoogleBottomNavBar>
     final opacity = WallpaperBackdrop.navBarOpacityOf(context);
     final navColor = navBarBodyColor(colorScheme)
         .withValues(alpha: opacity ?? 0.96);
+    // 底栏不在 WallpaperScope 子树内，故直接用 provider 计算自身模糊 sigma。
+    final barBlurValue = ref.watch(
+      themeSettingProvider.select((state) => state.wallpaper.barBlurValue),
+    );
+    final barBlurSigma = (opacity == null || opacity == 1)
+        ? 0.0
+        : (barBlurValue * maxBarBlur).clamp(0.0, maxBarBlur);
     final shadowStrength = isLight ? 1.0 : 3.0;
 
     const itemTextStyle = TextStyle(
@@ -395,7 +402,7 @@ class _GoogleBottomNavBarState extends ConsumerState<GoogleBottomNavBar>
                     ),
                     child: WallpaperPatch(
                       radius: barHeight / 2,
-                      blur: WallpaperScope.barBlurSigmaOf(context),
+                      blur: barBlurSigma,
                       useTexture: false,
                       child: Container(
                         height: barHeight,

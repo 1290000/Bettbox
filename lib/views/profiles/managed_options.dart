@@ -1601,6 +1601,7 @@ class _RouteSheetState extends State<_RouteSheet> {
           child: sections.isEmpty && customs.isEmpty
               ? NullStatus(label: appLocalizations.noData)
               : ListView(
+                  addRepaintBoundaries: false,
                   padding: const EdgeInsets.only(bottom: 16),
                   children: [
                     for (final category in RouteCategory.values)
@@ -1670,6 +1671,7 @@ class _RouteSheetState extends State<_RouteSheet> {
             : value,
     };
     return ListView(
+      addRepaintBoundaries: false,
       padding: const EdgeInsets.only(bottom: 24),
       children: [
         if (widget.route == null) _buildMode(),
