@@ -1,5 +1,3 @@
-import 'dart:ui' as ui;
-
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/widgets/fade_box.dart';
@@ -269,19 +267,13 @@ class CommonCard extends StatelessWidget {
         ? _CardPressScale(builder: buildCard)
         : buildCard(null);
 
-    final sigma =
-        WallpaperScope.cardBlurOf(context) *
-        (WallpaperScope.translucencyOf(context) == null ? 0 : maxCardBlur);
+    final sigma = WallpaperScope.cardBlurSigmaOf(context);
     final result = sigma <= 0
         ? card
-        : ClipRSuperellipse(
-            borderRadius: BorderRadius.circular(actualRadius),
-            child: BackdropFilter(
-              filter: ui.ImageFilter.blur(
-                sigmaX: sigma,
-                sigmaY: sigma,
-                tileMode: ui.TileMode.mirror,
-              ),
+        : RepaintBoundary(
+            child: WallpaperPatch(
+              radius: actualRadius,
+              blur: sigma,
               child: card,
             ),
           );

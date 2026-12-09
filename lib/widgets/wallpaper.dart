@@ -31,6 +31,12 @@ class WallpaperScope extends ConsumerWidget {
           ?.cardBlur ??
       0;
 
+  // 卡片/底栏实际使用的模糊 sigma（仅在有壁纸、且卡片非全不透明时生效）。
+  static double cardBlurSigmaOf(BuildContext context) {
+    if (translucencyOf(context) == null) return 0;
+    return cardBlurOf(context) * maxCardBlur;
+  }
+
   static BorderSide borderSideOf(ColorScheme colorScheme) => BorderSide(
     color: colorScheme.brightness == Brightness.light
         ? colorScheme.surfaceContainerLowest.withValues(alpha: 0.55)
@@ -361,15 +367,22 @@ class WallpaperMistPainter extends CustomPainter {
 
 class WallpaperPatch extends SingleChildRenderObjectWidget {
   final double radius;
+  final double blur;
 
-  const WallpaperPatch({super.key, required this.radius, super.child});
+  const WallpaperPatch({
+    super.key,
+    required this.radius,
+    this.blur = 0,
+    super.child,
+  });
 
   void _configure(BuildContext context, RenderWallpaperPatch renderObject) {
     final surface = _WallpaperSurface.of(context);
     renderObject
       ..frame = surface?.frame
       ..box = surface?.box
-      ..radius = radius;
+      ..radius = radius
+      ..blur = blur;
   }
 
   @override
@@ -390,6 +403,7 @@ class RenderWallpaperPatch extends RenderProxyBox {
   WallpaperFrame? _frame;
   ValueGetter<RenderBox?>? _box;
   double _radius = 0;
+  double _blur = 0;
 
   set frame(WallpaperFrame? value) {
     if (_frame == value) return;
@@ -409,22 +423,65 @@ class RenderWallpaperPatch extends RenderProxyBox {
     markNeedsPaint();
   }
 
+  set blur(double value) {
+    if (_blur == value) return;
+    _blur = value;
+    markNeedsPaint();
+  }
+
   @override
   void paint(PaintingContext context, Offset offset) {
     final frame = _frame;
     final backdrop = _box?.call();
     if (frame != null && backdrop != null && backdrop.hasSize) {
+      final canvas = context.canvas;
+      final rect = offset & size;
+      final backdropSize = backdrop.size;
       final origin = localToGlobal(Offset.zero, ancestor: backdrop);
-      context.canvas
+      final image = frame.image;
+      final imageSize = Size(image.width.toDouble(), image.height.toDouble());
+      final full = wallpaperSourceRect(imageSize, backdropSize, frame.focus);
+      final fx = (origin.dx / backdropSize.width).clamp(0.0, 1.0);
+      final fy = (origin.dy / backdropSize.height).clamp(0.0, 1.0);
+      final fw = (size.width / backdropSize.width).clamp(0.0, 1.0);
+      final fh = (size.height / backdropSize.height).clamp(0.0, 1.0);
+      final source = Rect.fromLTWH(
+        full.left + fx * full.width,
+        full.top + fy * full.height,
+        fw * full.width,
+        fh * full.height,
+      );
+      final paint = Paint()..filterQuality = FilterQuality.medium;
+      if (_blur > 0) {
+        paint.imageFilter = ui.ImageFilter.blur(
+          sigmaX: _blur,
+          sigmaY: _blur,
+          tileMode: TileMode.mirror,
+        );
+      }
+      canvas
         ..save()
         ..clipRSuperellipse(
-          RSuperellipse.fromRectAndRadius(
-            offset & size,
-            Radius.circular(_radius),
-          ),
+          RSuperellipse.fromRectAndRadius(rect, Radius.circular(_radius)),
+        )
+        ..drawImageRect(image, source, rect, paint);
+      final stops = frame.stops;
+      if (stops.isNotEmpty) {
+        canvas.drawRect(
+          rect,
+          Paint()
+            ..shader = ui.Gradient.linear(
+              rect.topLeft,
+              rect.bottomLeft,
+              [
+                for (final stop in stops)
+                  frame.page.withValues(alpha: stop.alpha),
+              ],
+              [for (final stop in stops) stop.at],
+            ),
         );
-      paintWallpaper(context.canvas, (offset - origin) & backdrop.size, frame);
-      context.canvas.restore();
+      }
+      canvas.restore();
     }
     super.paint(context, offset);
   }
