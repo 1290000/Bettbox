@@ -435,51 +435,81 @@ class RenderWallpaperPatch extends RenderProxyBox {
     final backdrop = _box?.call();
     if (frame != null && backdrop != null && backdrop.hasSize) {
       final canvas = context.canvas;
-      final rect = offset & size;
-      final backdropSize = backdrop.size;
       final origin = localToGlobal(Offset.zero, ancestor: backdrop);
+      final rect = (offset - origin) & backdrop.size;
       final image = frame.image;
       final imageSize = Size(image.width.toDouble(), image.height.toDouble());
-      final full = wallpaperSourceRect(imageSize, backdropSize, frame.focus);
-      final fx = (origin.dx / backdropSize.width).clamp(0.0, 1.0);
-      final fy = (origin.dy / backdropSize.height).clamp(0.0, 1.0);
-      final fw = (size.width / backdropSize.width).clamp(0.0, 1.0);
-      final fh = (size.height / backdropSize.height).clamp(0.0, 1.0);
-      final source = Rect.fromLTWH(
-        full.left + fx * full.width,
-        full.top + fy * full.height,
-        fw * full.width,
-        fh * full.height,
-      );
-      final paint = Paint()..filterQuality = FilterQuality.medium;
-      if (_blur > 0) {
-        paint.imageFilter = ui.ImageFilter.blur(
-          sigmaX: _blur,
-          sigmaY: _blur,
-          tileMode: TileMode.mirror,
-        );
-      }
+      final stops = frame.stops;
       canvas
         ..save()
         ..clipRSuperellipse(
-          RSuperellipse.fromRectAndRadius(rect, Radius.circular(_radius)),
-        )
-        ..drawImageRect(image, source, rect, paint);
-      final stops = frame.stops;
-      if (stops.isNotEmpty) {
-        canvas.drawRect(
-          rect,
+          RSuperellipse.fromRectAndRadius(
+            offset & size,
+            Radius.circular(_radius),
+          ),
+        );
+      if (_blur > 0) {
+        // 参考 BiliPai 的降采样思路：在缩小后的坐标系里绘制并模糊，再放大回原尺寸，
+        // 模糊像素量降为 1/downscale²，开销明显更低，视觉基本一致。
+        const downscale = 0.5;
+        canvas.scale(1 / downscale);
+        final scaled = Rect.fromLTWH(
+          rect.left * downscale,
+          rect.top * downscale,
+          rect.width * downscale,
+          rect.height * downscale,
+        );
+        final source = wallpaperSourceRect(imageSize, scaled.size, frame.focus);
+        canvas.drawImageRect(
+          image,
+          source,
+          scaled,
           Paint()
-            ..shader = ui.Gradient.linear(
-              rect.topLeft,
-              rect.bottomLeft,
-              [
-                for (final stop in stops)
-                  frame.page.withValues(alpha: stop.alpha),
-              ],
-              [for (final stop in stops) stop.at],
+            ..filterQuality = FilterQuality.low
+            ..imageFilter = ui.ImageFilter.blur(
+              sigmaX: _blur * downscale,
+              sigmaY: _blur * downscale,
+              tileMode: TileMode.mirror,
             ),
         );
+        if (stops.isNotEmpty) {
+          canvas.drawRect(
+            scaled,
+            Paint()
+              ..shader = ui.Gradient.linear(
+                scaled.topLeft,
+                scaled.bottomLeft,
+                [
+                  for (final stop in stops)
+                    frame.page.withValues(alpha: stop.alpha),
+                ],
+                [for (final stop in stops) stop.at],
+              ),
+          );
+        }
+      } else {
+        final source = wallpaperSourceRect(imageSize, rect.size, frame.focus);
+        canvas.drawImageRect(
+          image,
+          source,
+          rect,
+          Paint()..filterQuality = FilterQuality.medium,
+        );
+        if (stops.isNotEmpty) {
+          canvas.drawRect(
+            rect,
+            Paint()
+              ..shader = ui.Gradient.linear(
+                rect.topLeft,
+                rect.bottomLeft,
+                [
+                  for (final stop in stops)
+                    frame.page.withValues(alpha: stop.alpha),
+                ],
+                [for (final stop in stops) stop.at],
+              ),
+          );
+        }
       }
       canvas.restore();
     }

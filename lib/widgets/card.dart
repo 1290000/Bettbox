@@ -270,13 +270,7 @@ class CommonCard extends StatelessWidget {
     final sigma = WallpaperScope.cardBlurSigmaOf(context);
     final result = sigma <= 0
         ? card
-        : RepaintBoundary(
-            child: WallpaperPatch(
-              radius: actualRadius,
-              blur: sigma,
-              child: card,
-            ),
-          );
+        : WallpaperPatch(radius: actualRadius, blur: sigma, child: card);
 
     return switch (enterAnimated) {
       true => FadeScaleEnterBox(child: result),
