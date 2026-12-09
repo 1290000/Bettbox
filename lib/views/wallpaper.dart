@@ -551,7 +551,6 @@ class _WallpaperOpacity extends ConsumerWidget {
           onChanged: (value) =>
               _updateProps(ref, (props) => props.copyWith(cardBlur: value)),
         ),
-        const _CardBlurPreview(),
         _WallpaperSlider(
           label: switch (isMobileView) {
             true => appLocalizations.wallpaperNavBar,
@@ -1495,53 +1494,6 @@ class _WallpaperFocusPainter extends CustomPainter {
       oldDelegate.frame != frame ||
       oldDelegate.scrim != scrim ||
       oldDelegate.border != border;
-}
-
-class _CardBlurPreview extends StatelessWidget {
-  const _CardBlurPreview();
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = context.colorScheme;
-    final sigma = WallpaperScope.cardBlurSigmaOf(context);
-    final opacity = WallpaperScope.opacityOf(context) ?? 1.0;
-    final percent = maxCardBlur <= 0 ? 0 : (sigma / maxCardBlur * 100).round();
-    return Padding(
-      padding: const EdgeInsets.only(top: 10, bottom: 4),
-      child: RepaintBoundary(
-        child: WallpaperPatch(
-          radius: 16,
-          blur: sigma,
-          child: Container(
-            height: 72,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: colorScheme.cardColor.withValues(alpha: opacity),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: WallpaperScope.borderSideOf(colorScheme).color,
-                width: 0.8,
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.blur_on, size: 18, color: colorScheme.primary),
-                const SizedBox(width: 8),
-                Text(
-                  '$percent%',
-                  style: context.textTheme.labelLarge?.copyWith(
-                    color: colorScheme.onSurfaceVariant,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 class _WallpaperSlider extends StatelessWidget {
