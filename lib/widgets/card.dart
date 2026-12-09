@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/widgets/fade_box.dart';
@@ -267,9 +269,26 @@ class CommonCard extends StatelessWidget {
         ? _CardPressScale(builder: buildCard)
         : buildCard(null);
 
+    final sigma =
+        WallpaperScope.cardBlurOf(context) *
+        (WallpaperScope.translucencyOf(context) == null ? 0 : maxCardBlur);
+    final result = sigma <= 0
+        ? card
+        : ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(actualRadius),
+            child: BackdropFilter(
+              filter: ui.ImageFilter.blur(
+                sigmaX: sigma,
+                sigmaY: sigma,
+                tileMode: ui.TileMode.mirror,
+              ),
+              child: card,
+            ),
+          );
+
     return switch (enterAnimated) {
-      true => FadeScaleEnterBox(child: card),
-      false => card,
+      true => FadeScaleEnterBox(child: result),
+      false => result,
     };
   }
 }

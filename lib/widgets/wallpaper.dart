@@ -25,6 +25,12 @@ class WallpaperScope extends ConsumerWidget {
     return opacity == 1 ? null : opacity;
   }
 
+  static double cardBlurOf(BuildContext context) =>
+      context
+          .dependOnInheritedWidgetOfExactType<_WallpaperOpacity>()
+          ?.cardBlur ??
+      0;
+
   static BorderSide borderSideOf(ColorScheme colorScheme) => BorderSide(
     color: colorScheme.brightness == Brightness.light
         ? colorScheme.surfaceContainerLowest.withValues(alpha: 0.55)
@@ -37,10 +43,16 @@ class WallpaperScope extends ConsumerWidget {
     final opacity = ref.watch(
       wallpaperProvider.select((state) => isEnabled ? state?.opacity : null),
     );
+    final cardBlur = ref.watch(
+      themeSettingProvider.select(
+        (state) => isEnabled ? state.wallpaper.cardBlurValue : 0.0,
+      ),
+    );
     final colorScheme = context.colorScheme;
     final fabTheme = Theme.of(context).floatingActionButtonTheme;
     return _WallpaperOpacity(
       opacity: opacity,
+      cardBlur: cardBlur,
       child: FloatingActionButtonTheme(
         data: opacity == null || opacity == 1
             ? fabTheme
@@ -70,12 +82,17 @@ class WallpaperScope extends ConsumerWidget {
 
 class _WallpaperOpacity extends InheritedWidget {
   final double? opacity;
+  final double cardBlur;
 
-  const _WallpaperOpacity({required this.opacity, required super.child});
+  const _WallpaperOpacity({
+    required this.opacity,
+    required this.cardBlur,
+    required super.child,
+  });
 
   @override
   bool updateShouldNotify(_WallpaperOpacity oldWidget) =>
-      oldWidget.opacity != opacity;
+      oldWidget.opacity != opacity || oldWidget.cardBlur != cardBlur;
 }
 
 class _WallpaperSurface extends InheritedWidget {

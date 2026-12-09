@@ -460,6 +460,7 @@ abstract class WallpaperProps with _$WallpaperProps {
     double? blur,
     double? title,
     double? opacity,
+    double? cardBlur,
     double? sidebar,
     @Default(WallpaperSidebar.card)
     @JsonKey(unknownEnumValue: WallpaperSidebar.card)

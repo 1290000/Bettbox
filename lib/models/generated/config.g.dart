@@ -643,6 +643,7 @@ _WallpaperProps _$WallpaperPropsFromJson(Map<String, dynamic> json) =>
       blur: (json['blur'] as num?)?.toDouble(),
       title: (json['title'] as num?)?.toDouble(),
       opacity: (json['opacity'] as num?)?.toDouble(),
+      cardBlur: (json['cardBlur'] as num?)?.toDouble(),
       sidebar: (json['sidebar'] as num?)?.toDouble(),
       sidebarStyle:
           $enumDecodeNullable(
@@ -683,6 +684,7 @@ Map<String, dynamic> _$WallpaperPropsToJson(_WallpaperProps instance) =>
       'blur': instance.blur,
       'title': instance.title,
       'opacity': instance.opacity,
+      'cardBlur': instance.cardBlur,
       'sidebar': instance.sidebar,
       'sidebarStyle': _$WallpaperSidebarEnumMap[instance.sidebarStyle]!,
       'navBar': instance.navBar,

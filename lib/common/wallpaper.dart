@@ -23,6 +23,7 @@ const wallpaperTabs = {
 
 const maxWallpaperImages = 12;
 const maxWallpaperBlur = 30.0;
+const maxCardBlur = 20.0;
 const minWallpaperOpacity = 0.5;
 const wallpaperPanelRadius = 16.0;
 const wallpaperFabRadius = 20.0;
@@ -133,6 +134,8 @@ extension WallpaperPropsExt on WallpaperProps {
   double fadeOf(Brightness brightness) => fade ?? effect.fade(brightness);
 
   double get blurValue => blur ?? effect.blur;
+
+  double get cardBlurValue => cardBlur ?? 0;
 
   Offset get focus => Offset(focusX, focusY);
 

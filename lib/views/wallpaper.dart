@@ -26,11 +26,24 @@ void _updateProps(
 }
 
 extension on WallpaperProps {
-  bool get isAdjusted =>
-      [fade, blur, title, opacity, sidebar, navBar, veil].nonNulls.isNotEmpty;
+  bool get isAdjusted => [
+    fade,
+    blur,
+    title,
+    opacity,
+    cardBlur,
+    sidebar,
+    navBar,
+    veil,
+  ].nonNulls.isNotEmpty;
 
-  WallpaperProps resetLook() =>
-      copyWith(fade: null, blur: null, title: null, opacity: null);
+  WallpaperProps resetLook() => copyWith(
+    fade: null,
+    blur: null,
+    title: null,
+    opacity: null,
+    cardBlur: null,
+  );
 }
 
 enum _WallpaperPreview { navBar, veil }
@@ -529,6 +542,14 @@ class _WallpaperOpacity extends ConsumerWidget {
           isCustom: props.opacity != null,
           onChanged: (value) =>
               _updateProps(ref, (props) => props.copyWith(opacity: value)),
+        ),
+        _WallpaperSlider(
+          label: appLocalizations.wallpaperCardBlur,
+          value: props.cardBlurValue,
+          text: _percentOf(props.cardBlurValue),
+          isCustom: props.cardBlur != null,
+          onChanged: (value) =>
+              _updateProps(ref, (props) => props.copyWith(cardBlur: value)),
         ),
         _WallpaperSlider(
           label: switch (isMobileView) {
