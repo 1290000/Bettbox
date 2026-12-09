@@ -84,19 +84,17 @@ class ProvidersView extends ConsumerWidget with WallpaperProxiesTarget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    return RepaintBoundary(
-      child: AdaptiveSheetScaffold(
-        actions: [
-          IconButton(
-            onPressed: () => updateExternalProviders(ref, context),
-            tooltip: appLocalizations.update,
-            icon: const AppIcon(Icons.sync),
-          ),
-        ],
-        type: type,
-        body: const ProvidersBody(),
-        title: appLocalizations.providers,
-      ),
+    return AdaptiveSheetScaffold(
+      actions: [
+        IconButton(
+          onPressed: () => updateExternalProviders(ref, context),
+          tooltip: appLocalizations.update,
+          icon: const AppIcon(Icons.sync),
+        ),
+      ],
+      type: type,
+      body: const ProvidersBody(),
+      title: appLocalizations.providers,
     );
   }
 }
@@ -167,6 +165,7 @@ class _ProvidersBodyState extends ConsumerState<ProvidersBody> {
                 ),
                 sliver: SliverList.builder(
                   itemCount: itemCount,
+                  addRepaintBoundaries: false,
                   itemBuilder: (context, index) {
                     var current = 0;
                     for (final section in sections) {

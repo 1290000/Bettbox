@@ -166,7 +166,9 @@ class _HomePageState extends State<HomePage> {
             bodyWidget = WallpaperBackdrop(
               child: Stack(
                 children: [
-                  Positioned.fill(child: RepaintBoundary(child: pageContent)),
+                  // 卡片自绘模糊需每帧按卡片当前位置重算：此处不能再包 RepaintBoundary，
+                  // 否则滚动/切换时卡片图层被缓存平移，模糊贴图会“冻结”不跟随背景。
+                  Positioned.fill(child: pageContent),
                   Positioned(
                     left: 0,
                     right: 0,
