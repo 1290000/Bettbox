@@ -999,6 +999,7 @@ class _RegionsSheetState extends State<_RegionsSheet> {
             ),
         ],
         body: ListView.builder(
+          addRepaintBoundaries: false,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           itemCount: regions.length + _customRegions.length + 1,
           itemBuilder: (context, index) {
@@ -1966,6 +1967,7 @@ class _RuleSetPickerSheetState extends State<_RuleSetPickerSheet> {
               child: sets.isEmpty
                   ? NullStatus(label: appLocalizations.noData)
                   : ListView.builder(
+                      addRepaintBoundaries: false,
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       itemCount: sets.length,
                       itemBuilder: (_, index) {
