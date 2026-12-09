@@ -165,15 +165,18 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
   }
 
   void _apply(WallpaperFrame? next) {
-    final image = _frame?.image;
+    final prev = _frame;
+    final image = prev?.image;
     if (next == null || !widget.isEnabled) {
       image?.dispose();
       _frame = null;
+      _clearBlur();
       _scheduleBlur();
       return;
     }
     final isSame = image != null && image.isCloneOf(next.image);
     if (!isSame) image?.dispose();
+    final focusChanged = prev == null || prev.focus != next.focus;
     _frame = (
       image: isSame ? image : next.image.clone(),
       focus: next.focus,
@@ -186,7 +189,17 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
       veil: next.veil,
       floors: next.floors,
     );
+    // 壁纸或焦点变化：先丢弃旧纹理，过渡期让 patch 走实时模糊回退，
+    // 避免新背景 + 旧模糊纹理错配造成的 1~2 帧闪跳。
+    if (!isSame || focusChanged) _clearBlur();
     _scheduleBlur();
+  }
+
+  void _clearBlur() {
+    final old = _blur;
+    _blurKey = null;
+    _blur = null;
+    _disposeBlurLater(old);
   }
 
   // 卡片/底栏实际使用的模糊 sigma（与 WallpaperScope.cardBlurSigmaOf 同门控）：
