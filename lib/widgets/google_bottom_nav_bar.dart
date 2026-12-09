@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
@@ -209,6 +210,15 @@ class _GoogleBottomNavBarState extends ConsumerState<GoogleBottomNavBar>
         .withValues(alpha: opacity ?? 0.96);
     final shadowStrength = isLight ? 1.0 : 3.0;
 
+    // 底栏不在页面 WallpaperScope(_WallpaperOpacity) 子树内，直接用 provider 计算模糊：
+    // 有壁纸且底栏非全不透明时，barBlur 比例映射到 maxBarBlur 上限。
+    final barBlurValue = ref.watch(
+      themeSettingProvider.select((state) => state.wallpaper.barBlurValue),
+    );
+    final barBlurSigma = opacity == null || opacity == 1
+        ? 0.0
+        : (barBlurValue * maxBarBlur).clamp(0.0, maxBarBlur);
+
     const itemTextStyle = TextStyle(
       fontSize: 10.5,
       fontWeight: FontWeight.w500,
@@ -395,176 +405,194 @@ class _GoogleBottomNavBarState extends ConsumerState<GoogleBottomNavBar>
                     ),
                     child: WallpaperPatch(
                       radius: barHeight / 2,
-                      blur: WallpaperScope.barBlurSigmaOf(context),
-                      useTexture: false,
-                      child: Container(
-                        height: barHeight,
-                        decoration: ShapeDecoration(
-                          color: navColor,
-                          shape: barShape.copyWith(
-                            side: opacity == null || opacity == 1
-                                ? const BorderSide(color: Colors.transparent)
-                                : WallpaperScope.borderSideOf(colorScheme),
+                      child: ClipRSuperellipse(
+                        borderRadius: BorderRadius.circular(barHeight / 2),
+                        child: BackdropFilter.grouped(
+                          enabled: barBlurSigma > 0,
+                          filter: ui.ImageFilter.blur(
+                            sigmaX: barBlurSigma,
+                            sigmaY: barBlurSigma,
+                            tileMode: ui.TileMode.mirror,
                           ),
-                        ),
-                        child: Stack(
-                          alignment: Alignment.centerLeft,
-                          children: [
-                            if (count > 0)
-                              Positioned.fill(
-                                child: RepaintBoundary(
-                                  child: CustomPaint(
-                                    painter: NavBarPillPainter(
-                                      position: _posController,
-                                      lift: _liftController,
-                                      dragOffset: _dragOffset,
-                                      count: count,
-                                      slot: navBarSlotResistance,
-                                      color: primaryColor,
-                                      baseAlpha: isLight ? 0.12 : 0.20,
-                                      activeAlpha: isLight ? 0.18 : 0.26,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            RepaintBoundary(
-                              child: AnimatedBuilder(
-                                animation: Listenable.merge([
-                                  _posController,
-                                  _dragOffset,
-                                  _pressedIndex,
-                                  _liftController,
-                                ]),
-                                builder: (context, _) {
-                                  final currentPos = navBarSlotResistance(
-                                    _posController.value + _dragOffset.value,
-                                    count,
-                                  );
-                                  final pressedIdx = _pressedIndex.value;
-                                  final liftValue = _liftController.value;
-
-                                  final jumpFrom = _jumpFromIndex;
-                                  final jumpTo = _jumpToIndex;
-                                  final isNonAdjacentJump =
-                                      jumpFrom != null &&
-                                      jumpTo != null &&
-                                      (jumpFrom - jumpTo).abs() > 1;
-                                  final minJump = isNonAdjacentJump
-                                      ? math.min(jumpFrom, jumpTo)
-                                      : -1;
-                                  final maxJump = isNonAdjacentJump
-                                      ? math.max(jumpFrom, jumpTo)
-                                      : -1;
-
-                                  return Row(
-                                    children: List.generate(count, (index) {
-                                      final item =
-                                          widget.navigationItems[index];
-                                      final isPressed = index == pressedIdx;
-                                      final double itemScale;
-                                      final Color itemColor;
-                                      if (isNonAdjacentJump &&
-                                          index > minJump &&
-                                          index < maxJump) {
-                                        itemScale = 1.0;
-                                        itemColor = onSurfaceVariantColor;
-                                      } else {
-                                        final double selectFactor;
-                                        if (isNonAdjacentJump) {
-                                          if (index == jumpFrom) {
-                                            final distFromOrigin =
-                                                (currentPos - jumpFrom)
-                                                    .abs()
-                                                    .clamp(0.0, 1.0);
-                                            selectFactor =
-                                                1.0 -
-                                                Curves.easeOut.transform(
-                                                  distFromOrigin,
-                                                );
-                                          } else if (index == jumpTo) {
-                                            final distToTarget =
-                                                (currentPos - jumpTo)
-                                                    .abs()
-                                                    .clamp(0.0, 1.0);
-                                            selectFactor =
-                                                1.0 -
-                                                Curves.easeOut.transform(
-                                                  distToTarget,
-                                                );
-                                          } else {
-                                            selectFactor = 0.0;
-                                          }
-                                        } else {
-                                          final rawDist = (currentPos - index)
-                                              .abs();
-                                          if (rawDist >= 1.0) {
-                                            selectFactor = 0.0;
-                                          } else {
-                                            final dist = rawDist.clamp(
-                                              0.0,
-                                              1.0,
-                                            );
-                                            selectFactor =
-                                                1.0 -
-                                                Curves.easeOut.transform(dist);
-                                          }
-                                        }
-
-                                        if (selectFactor <= 0.0 && !isPressed) {
-                                          itemScale = 1.0;
-                                          itemColor = onSurfaceVariantColor;
-                                        } else {
-                                          itemScale = isPressed
-                                              ? (1.0 - 0.05 * liftValue)
-                                              : (1.0 + 0.04 * selectFactor);
-                                          itemColor = Color.lerp(
-                                            onSurfaceVariantColor,
-                                            primaryColor,
-                                            selectFactor,
-                                          )!;
-                                        }
-                                      }
-
-                                      return Expanded(
-                                        child: Center(
-                                          child: Transform.scale(
-                                            scale: itemScale,
-                                            alignment: Alignment.center,
-                                            child: Column(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                IconTheme(
-                                                  data: IconThemeData(
-                                                    color: itemColor,
-                                                    size: 22,
-                                                  ),
-                                                  child:
-                                                      context.resolveIconWidget(
-                                                        item.icon,
-                                                      ) ??
-                                                      item.icon,
-                                                ),
-                                                const SizedBox(height: 2),
-                                                Text(
-                                                  localizedLabels[index],
-                                                  style: itemTextStyle.copyWith(
-                                                    color: itemColor,
-                                                  ),
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        ),
-                                      );
-                                    }),
-                                  );
-                                },
+                          child: Container(
+                            height: barHeight,
+                            decoration: ShapeDecoration(
+                              color: navColor,
+                              shape: barShape.copyWith(
+                                side: opacity == null || opacity == 1
+                                    ? const BorderSide(
+                                        color: Colors.transparent,
+                                      )
+                                    : WallpaperScope.borderSideOf(colorScheme),
                               ),
                             ),
-                          ],
+                            child: Stack(
+                              alignment: Alignment.centerLeft,
+                              children: [
+                                if (count > 0)
+                                  Positioned.fill(
+                                    child: RepaintBoundary(
+                                      child: CustomPaint(
+                                        painter: NavBarPillPainter(
+                                          position: _posController,
+                                          lift: _liftController,
+                                          dragOffset: _dragOffset,
+                                          count: count,
+                                          slot: navBarSlotResistance,
+                                          color: primaryColor,
+                                          baseAlpha: isLight ? 0.12 : 0.20,
+                                          activeAlpha: isLight ? 0.18 : 0.26,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                RepaintBoundary(
+                                  child: AnimatedBuilder(
+                                    animation: Listenable.merge([
+                                      _posController,
+                                      _dragOffset,
+                                      _pressedIndex,
+                                      _liftController,
+                                    ]),
+                                    builder: (context, _) {
+                                      final currentPos = navBarSlotResistance(
+                                        _posController.value +
+                                            _dragOffset.value,
+                                        count,
+                                      );
+                                      final pressedIdx = _pressedIndex.value;
+                                      final liftValue = _liftController.value;
+
+                                      final jumpFrom = _jumpFromIndex;
+                                      final jumpTo = _jumpToIndex;
+                                      final isNonAdjacentJump =
+                                          jumpFrom != null &&
+                                          jumpTo != null &&
+                                          (jumpFrom - jumpTo).abs() > 1;
+                                      final minJump = isNonAdjacentJump
+                                          ? math.min(jumpFrom, jumpTo)
+                                          : -1;
+                                      final maxJump = isNonAdjacentJump
+                                          ? math.max(jumpFrom, jumpTo)
+                                          : -1;
+
+                                      return Row(
+                                        children: List.generate(count, (index) {
+                                          final item =
+                                              widget.navigationItems[index];
+                                          final isPressed = index == pressedIdx;
+                                          final double itemScale;
+                                          final Color itemColor;
+                                          if (isNonAdjacentJump &&
+                                              index > minJump &&
+                                              index < maxJump) {
+                                            itemScale = 1.0;
+                                            itemColor = onSurfaceVariantColor;
+                                          } else {
+                                            final double selectFactor;
+                                            if (isNonAdjacentJump) {
+                                              if (index == jumpFrom) {
+                                                final distFromOrigin =
+                                                    (currentPos - jumpFrom)
+                                                        .abs()
+                                                        .clamp(0.0, 1.0);
+                                                selectFactor =
+                                                    1.0 -
+                                                    Curves.easeOut.transform(
+                                                      distFromOrigin,
+                                                    );
+                                              } else if (index == jumpTo) {
+                                                final distToTarget =
+                                                    (currentPos - jumpTo)
+                                                        .abs()
+                                                        .clamp(0.0, 1.0);
+                                                selectFactor =
+                                                    1.0 -
+                                                    Curves.easeOut.transform(
+                                                      distToTarget,
+                                                    );
+                                              } else {
+                                                selectFactor = 0.0;
+                                              }
+                                            } else {
+                                              final rawDist =
+                                                  (currentPos - index).abs();
+                                              if (rawDist >= 1.0) {
+                                                selectFactor = 0.0;
+                                              } else {
+                                                final dist = rawDist.clamp(
+                                                  0.0,
+                                                  1.0,
+                                                );
+                                                selectFactor =
+                                                    1.0 -
+                                                    Curves.easeOut.transform(
+                                                      dist,
+                                                    );
+                                              }
+                                            }
+
+                                            if (selectFactor <= 0.0 &&
+                                                !isPressed) {
+                                              itemScale = 1.0;
+                                              itemColor = onSurfaceVariantColor;
+                                            } else {
+                                              itemScale = isPressed
+                                                  ? (1.0 - 0.05 * liftValue)
+                                                  : (1.0 + 0.04 * selectFactor);
+                                              itemColor = Color.lerp(
+                                                onSurfaceVariantColor,
+                                                primaryColor,
+                                                selectFactor,
+                                              )!;
+                                            }
+                                          }
+
+                                          return Expanded(
+                                            child: Center(
+                                              child: Transform.scale(
+                                                scale: itemScale,
+                                                alignment: Alignment.center,
+                                                child: Column(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    IconTheme(
+                                                      data: IconThemeData(
+                                                        color: itemColor,
+                                                        size: 22,
+                                                      ),
+                                                      child:
+                                                          context
+                                                              .resolveIconWidget(
+                                                                item.icon,
+                                                              ) ??
+                                                          item.icon,
+                                                    ),
+                                                    const SizedBox(height: 2),
+                                                    Text(
+                                                      localizedLabels[index],
+                                                      style: itemTextStyle
+                                                          .copyWith(
+                                                            color: itemColor,
+                                                          ),
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                          );
+                                        }),
+                                      );
+                                    },
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         ),
                       ),
                     ),

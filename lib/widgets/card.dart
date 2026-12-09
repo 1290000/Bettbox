@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/widgets/fade_box.dart';
@@ -268,9 +270,23 @@ class CommonCard extends StatelessWidget {
         : buildCard(null);
 
     final sigma = WallpaperScope.cardBlurSigmaOf(context);
-    final result = sigma <= 0
-        ? card
-        : WallpaperPatch(radius: actualRadius, blur: sigma, child: card);
+    Widget result = card;
+    if (sigma > 0) {
+      // 真·实时背景模糊：BackdropFilter.grouped 自动向上查找最近 WallpaperBackdrop
+      // 的 BackdropGroup，以真实壁纸为 backdrop 做合成阶段模糊；clip 到卡片圆角限定范围。
+      // 所有卡片使用完全相同的 filter 参数，便于引擎合并为单次背景模糊 pass。
+      result = ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(actualRadius),
+        child: BackdropFilter.grouped(
+          filter: ui.ImageFilter.blur(
+            sigmaX: sigma,
+            sigmaY: sigma,
+            tileMode: ui.TileMode.mirror,
+          ),
+          child: card,
+        ),
+      );
+    }
 
     return switch (enterAnimated) {
       true => FadeScaleEnterBox(child: result),
