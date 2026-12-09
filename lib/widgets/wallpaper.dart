@@ -545,7 +545,7 @@ class RenderWallpaperPatch extends RenderProxyBox {
           RSuperellipse.fromRectAndRadius(cardRect, Radius.circular(_radius)),
         );
       if (_blur > 0 && texture != null) {
-        _paintTexture(canvas, texture, origin, cardRect);
+        _paintTexture(canvas, texture, backdropRect);
       } else {
         _paintRealtime(canvas, frame, backdropRect);
       }
@@ -558,32 +558,18 @@ class RenderWallpaperPatch extends RenderProxyBox {
     super.paint(context, offset);
   }
 
-  // 预模糊纹理共享采样：从唯一的模糊图取卡片对应子矩形，一次 blit，
-  // 无实时模糊、无全屏绘制；整图已模糊，边界即真实模糊，无缝且铺满卡片。
-  void _paintTexture(
-    Canvas canvas,
-    WallpaperBlur texture,
-    Offset origin,
-    Rect cardRect,
-  ) {
-    final k = texture.scale;
+  // 预模糊纹理：整张模糊图已按「壁纸 cover-fit 到 backdrop」生成，直接按背景原点
+  // 对齐铺满到 backdropRect（与 sharp/实时路径同一映射），再由卡片圆角裁剪。
+  // 低分辨率纹理放大填满 → 廉价 blit，且与背景壁纸严格对齐、铺满无缺口。
+  void _paintTexture(Canvas canvas, WallpaperBlur texture, Rect backdropRect) {
     final textureSize = Size(
       texture.image.width.toDouble(),
       texture.image.height.toDouble(),
     );
-    final width = math.min(size.width * k, textureSize.width);
-    final height = math.min(size.height * k, textureSize.height);
-    final left = (origin.dx * k)
-        .clamp(0.0, math.max(0.0, textureSize.width - width))
-        .toDouble();
-    final top = (origin.dy * k)
-        .clamp(0.0, math.max(0.0, textureSize.height - height))
-        .toDouble();
-    final source = Rect.fromLTWH(left, top, width, height);
     canvas.drawImageRect(
       texture.image,
-      source,
-      cardRect,
+      Offset.zero & textureSize,
+      backdropRect,
       Paint()..filterQuality = FilterQuality.low,
     );
   }
