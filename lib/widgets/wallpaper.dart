@@ -384,7 +384,8 @@ class WallpaperFab extends ConsumerWidget {
       isEnabled: WallpaperScope.translucencyOf(context) != null,
       child: WallpaperPatch(
         radius: isPlain ? wallpaperFabRadius : _radius,
-        blur: WallpaperScope.cardBlurSigmaOf(context),
+        // 悬浮按钮模糊跟随「导航栏/侧栏」模糊设置（对所有按钮样式生效）。
+        blur: WallpaperScope.barBlurSigmaOf(context),
         child: isPlain
             ? child
             : FloatingActionButtonTheme(
