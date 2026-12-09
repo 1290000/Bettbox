@@ -137,6 +137,8 @@ extension WallpaperPropsExt on WallpaperProps {
 
   double get cardBlurValue => cardBlur ?? 0;
 
+  double get barBlurValue => barBlur ?? 0;
+
   Offset get focus => Offset(focusX, focusY);
 
   WallpaperSidebar get sidebarLook =>

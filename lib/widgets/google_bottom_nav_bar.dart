@@ -395,7 +395,8 @@ class _GoogleBottomNavBarState extends ConsumerState<GoogleBottomNavBar>
                     ),
                     child: WallpaperPatch(
                       radius: barHeight / 2,
-                      blur: WallpaperScope.cardBlurSigmaOf(context),
+                      blur: WallpaperScope.barBlurSigmaOf(context),
+                      useTexture: false,
                       child: Container(
                         height: barHeight,
                         decoration: ShapeDecoration(

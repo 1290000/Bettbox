@@ -32,9 +32,20 @@ class WallpaperScope extends ConsumerWidget {
       0;
 
   // 卡片/底栏实际使用的模糊 sigma（仅在有壁纸、且卡片非全不透明时生效）。
+  static double barBlurOf(BuildContext context) =>
+      context
+          .dependOnInheritedWidgetOfExactType<_WallpaperOpacity>()
+          ?.barBlur ??
+      0;
+
   static double cardBlurSigmaOf(BuildContext context) {
     if (translucencyOf(context) == null) return 0;
     return cardBlurOf(context) * maxCardBlur;
+  }
+
+  static double barBlurSigmaOf(BuildContext context) {
+    if (translucencyOf(context) == null) return 0;
+    return barBlurOf(context) * maxCardBlur;
   }
 
   static BorderSide borderSideOf(ColorScheme colorScheme) => BorderSide(
@@ -54,11 +65,17 @@ class WallpaperScope extends ConsumerWidget {
         (state) => isEnabled ? state.wallpaper.cardBlurValue : 0.0,
       ),
     );
+    final barBlur = ref.watch(
+      themeSettingProvider.select(
+        (state) => isEnabled ? state.wallpaper.barBlurValue : 0.0,
+      ),
+    );
     final colorScheme = context.colorScheme;
     final fabTheme = Theme.of(context).floatingActionButtonTheme;
     return _WallpaperOpacity(
       opacity: opacity,
       cardBlur: cardBlur,
+      barBlur: barBlur,
       child: FloatingActionButtonTheme(
         data: opacity == null || opacity == 1
             ? fabTheme
@@ -89,16 +106,20 @@ class WallpaperScope extends ConsumerWidget {
 class _WallpaperOpacity extends InheritedWidget {
   final double? opacity;
   final double cardBlur;
+  final double barBlur;
 
   const _WallpaperOpacity({
     required this.opacity,
     required this.cardBlur,
+    required this.barBlur,
     required super.child,
   });
 
   @override
   bool updateShouldNotify(_WallpaperOpacity oldWidget) =>
-      oldWidget.opacity != opacity || oldWidget.cardBlur != cardBlur;
+      oldWidget.opacity != opacity ||
+      oldWidget.cardBlur != cardBlur ||
+      oldWidget.barBlur != barBlur;
 }
 
 class _WallpaperSurface extends InheritedWidget {
@@ -473,11 +494,13 @@ class WallpaperMistPainter extends CustomPainter {
 class WallpaperPatch extends SingleChildRenderObjectWidget {
   final double radius;
   final double blur;
+  final bool useTexture;
 
   const WallpaperPatch({
     super.key,
     required this.radius,
     this.blur = 0,
+    this.useTexture = true,
     super.child,
   });
 
@@ -488,6 +511,7 @@ class WallpaperPatch extends SingleChildRenderObjectWidget {
       ..box = surface?.box
       ..radius = radius
       ..blur = blur
+      ..useTexture = useTexture
       ..blurTexture = surface?.blur;
   }
 
@@ -511,6 +535,7 @@ class RenderWallpaperPatch extends RenderProxyBox {
   WallpaperBlur? _blurTexture;
   double _radius = 0;
   double _blur = 0;
+  bool _useTexture = true;
 
   set frame(WallpaperFrame? value) {
     if (_frame == value) return;
@@ -542,6 +567,12 @@ class RenderWallpaperPatch extends RenderProxyBox {
     markNeedsPaint();
   }
 
+  set useTexture(bool value) {
+    if (_useTexture == value) return;
+    _useTexture = value;
+    markNeedsPaint();
+  }
+
   @override
   void paint(PaintingContext context, Offset offset) {
     final frame = _frame;
@@ -557,7 +588,7 @@ class RenderWallpaperPatch extends RenderProxyBox {
         ..clipRSuperellipse(
           RSuperellipse.fromRectAndRadius(cardRect, Radius.circular(_radius)),
         );
-      if (_blur > 0 && texture != null) {
+      if (_blur > 0 && _useTexture && texture != null) {
         _paintTexture(canvas, texture, backdropRect);
       } else {
         _paintRealtime(canvas, frame, backdropRect);
