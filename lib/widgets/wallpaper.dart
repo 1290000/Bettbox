@@ -581,12 +581,17 @@ class RenderWallpaperPatch extends RenderProxyBox {
     final backdrop = _box?.call();
     if (frame != null && backdrop != null && backdrop.hasSize) {
       final canvas = context.canvas;
-      // 关键：用「全局屏幕坐标」计算卡片相对壁纸背景的位置，避免滚动/嵌套容器下
-      // offset-origin 相对坐标算错（会放大错位/只糊一截）。
-      final cardGlobal = localToGlobal(Offset.zero);
+      // 用全局屏幕坐标 + 卡片两条边向量：同时得到位移(dx,dy)与祖先缩放(sx,sy)。
+      // 这样在滚动位移、以及任何祖先缩放(如回弹 Transform、缩放动画)下，都能按
+      // 「卡片当前在屏幕上的真实位置/大小」去固定壁纸纹理里取对应子矩形，避免错位。
+      final g00 = localToGlobal(Offset.zero);
+      final g10 = localToGlobal(Offset(size.width, 0));
+      final g01 = localToGlobal(Offset(0, size.height));
       final backdropGlobal = backdrop.localToGlobal(Offset.zero);
-      final dx = cardGlobal.dx - backdropGlobal.dx;
-      final dy = cardGlobal.dy - backdropGlobal.dy;
+      final dx = g00.dx - backdropGlobal.dx;
+      final dy = g00.dy - backdropGlobal.dy;
+      final sx = size.width <= 0 ? 1.0 : (g10.dx - g00.dx) / size.width;
+      final sy = size.height <= 0 ? 1.0 : (g01.dy - g00.dy) / size.height;
       final backdropRect = Rect.fromLTWH(
         -dx,
         -dy,
@@ -601,7 +606,7 @@ class RenderWallpaperPatch extends RenderProxyBox {
           RSuperellipse.fromRectAndRadius(cardRect, Radius.circular(_radius)),
         );
       if (_blur > 0 && _useTexture && texture != null) {
-        _paintTexture(canvas, texture, dx, dy, cardRect);
+        _paintTexture(canvas, texture, dx, dy, sx, sy, cardRect);
       } else {
         _paintRealtime(canvas, frame, backdropRect);
       }
@@ -615,12 +620,15 @@ class RenderWallpaperPatch extends RenderProxyBox {
   }
 
   // 预模糊纹理：从「整幅壁纸 cover-fit 后按 0.5 降采样」的纹理里，按卡片在屏幕上的
-  // 真实位置取出对应子矩形，铺满卡片。每帧仅一次 drawImageRect（blit），无实时高斯。
+  // 真实位置与大小（含祖先缩放 sx/sy）取出对应子矩形，铺满卡片。每帧仅一次
+  // drawImageRect（blit），无实时高斯。
   void _paintTexture(
     Canvas canvas,
     WallpaperBlur texture,
     double dx,
     double dy,
+    double sx,
+    double sy,
     Rect cardRect,
   ) {
     final k = texture.scale;
@@ -628,8 +636,14 @@ class RenderWallpaperPatch extends RenderProxyBox {
       texture.image.width.toDouble(),
       texture.image.height.toDouble(),
     );
-    final width = (size.width * k).clamp(0.0, textureSize.width);
-    final height = (size.height * k).clamp(0.0, textureSize.height);
+    final width = (size.width * k * sx)
+        .abs()
+        .clamp(0.0, textureSize.width)
+        .toDouble();
+    final height = (size.height * k * sy)
+        .abs()
+        .clamp(0.0, textureSize.height)
+        .toDouble();
     if (width <= 0 || height <= 0) return;
     final left = (dx * k)
         .clamp(0.0, math.max(0.0, textureSize.width - width))

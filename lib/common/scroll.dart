@@ -15,6 +15,35 @@ class BaseScrollBehavior extends MaterialScrollBehavior {
     if (system.isDesktop) PointerDeviceKind.mouse,
     PointerDeviceKind.unknown,
   };
+
+  // 说明：Android 默认使用 StretchingOverscrollIndicator，在 Impeller 下它通过
+  // `ImageFiltered(ImageFilter.shader(...))` 对“整块滚动内容”做后处理拉伸（不在
+  // localToGlobal 的几何变换链里）；Skia 下则用祖先 `Transform(scale)`。两者都会把
+  // 卡片自绘的模糊纹理连同卡片一起拉伸/位移，导致回弹时模糊“跟着卡片弹”。
+  // 因为这种拉伸发生在内容栅格化之后，任何基于 localToGlobal 的逐卡采样都无法还原
+  // 固定壁纸，故这里改用不改变内容几何的辉光效果：内容不被拉伸/平移，卡片模糊始终
+  // 对齐固定壁纸（回弹时表现为边缘辉光，而非内容整体位移）。
+  @override
+  Widget buildOverscrollIndicator(
+    BuildContext context,
+    Widget child,
+    ScrollableDetails details,
+  ) {
+    switch (getPlatform(context)) {
+      case TargetPlatform.android:
+      case TargetPlatform.fuchsia:
+        return GlowingOverscrollIndicator(
+          axisDirection: details.direction,
+          color: Theme.of(context).colorScheme.secondary,
+          child: child,
+        );
+      case TargetPlatform.iOS:
+      case TargetPlatform.linux:
+      case TargetPlatform.macOS:
+      case TargetPlatform.windows:
+        return child;
+    }
+  }
 }
 
 class HiddenBarScrollBehavior extends BaseScrollBehavior {
