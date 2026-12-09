@@ -40,7 +40,7 @@ class WallpaperScope extends ConsumerWidget {
 
   static double cardBlurSigmaOf(BuildContext context) {
     if (translucencyOf(context) == null) return 0;
-    return cardBlurOf(context) * maxCardBlur;
+    return (cardBlurOf(context) * maxCardBlur).clamp(0, maxCardBlur);
   }
 
   static double barBlurSigmaOf(BuildContext context) {
@@ -384,6 +384,8 @@ class WallpaperFab extends ConsumerWidget {
       isEnabled: WallpaperScope.translucencyOf(context) != null,
       child: WallpaperPatch(
         radius: isPlain ? wallpaperFabRadius : _radius,
+        // FAB 同样接入卡片模糊（同一 sigma 门控/上限）：无壁纸或全不透明时为 0，自然不模糊。
+        blur: WallpaperScope.cardBlurSigmaOf(context),
         child: isPlain
             ? child
             : FloatingActionButtonTheme(
