@@ -508,6 +508,9 @@ class _ScrollEdgeFadeState extends ConsumerState<_ScrollEdgeFade> {
             ? context.colorScheme.pageColor
             : null);
     final opaque = color != null && color.a == 1;
+    // 卡片模糊走 BackdropFilter.grouped 实时背景捕获；顶边渐隐用的是 ShaderMaskLayer
+    // （saveLayer），会阻断 grouped 捕获壁纸，故卡片模糊开启时禁用该 mask，保持模糊正确。
+    final blurActive = WallpaperScope.cardBlurSigmaOf(context) > 0;
     return NotificationListener<ScrollMetricsNotification>(
       onNotification: (notification) => _handleScroll(
         notification.metrics,
@@ -532,7 +535,7 @@ class _ScrollEdgeFadeState extends ConsumerState<_ScrollEdgeFade> {
                 _EdgeMask(
                   extent: _extent,
                   rise: _rise,
-                  strength: opaque ? 0 : value,
+                  strength: (opaque || blurActive) ? 0 : value,
                   stops: _stops,
                   alphas: _alphas,
                   child: child,

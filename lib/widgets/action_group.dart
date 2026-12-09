@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
@@ -52,7 +53,7 @@ class ActionGroup extends ConsumerWidget {
     final extent = style == ActionStyle.circle || children.length <= 1
         ? actionGroupHeight
         : actionGroupHeight + 4;
-    return _ActionGroupLayout(
+    final layout = _ActionGroupLayout(
       style: style,
       color: color,
       side: side,
@@ -69,6 +70,21 @@ class ActionGroup extends ConsumerWidget {
             baseStyle,
           ),
       ],
+    );
+    // 按钮组的实时背景模糊（与底栏同源 sigma）：BackdropFilter.grouped 以真实壁纸
+    // 为 backdrop，clip 到组整体圆角范围。0% / 无壁纸时不加，保持原样。
+    final sigma = WallpaperScope.barBlurSigmaOf(context);
+    if (sigma <= 0) return layout;
+    return ClipRSuperellipse(
+      borderRadius: BorderRadius.circular(actionGroupHeight / 2),
+      child: BackdropFilter.grouped(
+        filter: ui.ImageFilter.blur(
+          sigmaX: sigma,
+          sigmaY: sigma,
+          tileMode: ui.TileMode.mirror,
+        ),
+        child: layout,
+      ),
     );
   }
 
