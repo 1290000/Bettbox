@@ -45,7 +45,7 @@ class WallpaperScope extends ConsumerWidget {
 
   static double barBlurSigmaOf(BuildContext context) {
     if (translucencyOf(context) == null) return 0;
-    return barBlurOf(context) * maxCardBlur;
+    return (barBlurOf(context) * maxBarBlur).clamp(0, maxBarBlur);
   }
 
   static BorderSide borderSideOf(ColorScheme colorScheme) => BorderSide(

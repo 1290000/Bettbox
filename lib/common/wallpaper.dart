@@ -24,6 +24,9 @@ const wallpaperTabs = {
 const maxWallpaperImages = 12;
 const maxWallpaperBlur = 30.0;
 const maxCardBlur = 20.0;
+
+/// 导航栏 / 侧栏模糊 sigma 上限（卡片取 [maxCardBlur]）。
+const maxBarBlur = maxCardBlur * 0.8;
 const minWallpaperOpacity = 0.5;
 const wallpaperPanelRadius = 16.0;
 const wallpaperFabRadius = 20.0;
