@@ -328,6 +328,67 @@ Rect wallpaperSourceRect(Size source, Size target, Offset focus) {
   );
 }
 
+/// 预模糊壁纸纹理：整幅壁纸 cover-fit 到 `backdropSize * scale` 后烘焙一次模糊，
+/// 供所有卡片 / 底栏共享采样，避免每帧实时 `ImageFilter`。
+class WallpaperBlur {
+  /// 已模糊、已降采样的纹理图（逻辑尺寸 = backdropSize * scale）。
+  final ui.Image image;
+
+  /// 纹理像素相对 backdrop 逻辑像素的缩放比例（如 0.5）。
+  final double scale;
+
+  /// 采样时的屏幕空间 sigma（用于缓存命中判定）。
+  final double sigma;
+
+  const WallpaperBlur({
+    required this.image,
+    required this.scale,
+    required this.sigma,
+  });
+}
+
+/// 把整幅壁纸 cover-fit 到 `backdropSize * downscale` 并烘焙一次模糊。
+///
+/// 纹理内的模糊 sigma 使用 `sigma * downscale`，采样放大回逻辑尺寸后屏幕有效
+/// sigma 恰为 [sigma]。`tileMode: clamp` 保证边缘仍不透明，切片可完全覆盖底层。
+Future<ui.Image> renderBlurredWallpaper({
+  required ui.Image source,
+  required Size backdropSize,
+  required Offset focus,
+  required double sigma,
+  double downscale = 0.5,
+}) async {
+  final dst = Size(
+    backdropSize.width * downscale,
+    backdropSize.height * downscale,
+  );
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(recorder);
+  final view = wallpaperSourceRect(
+    Size(source.width.toDouble(), source.height.toDouble()),
+    backdropSize,
+    focus,
+  );
+  canvas.drawImageRect(
+    source,
+    view,
+    Offset.zero & dst,
+    Paint()
+      ..filterQuality = FilterQuality.medium
+      ..imageFilter = ui.ImageFilter.blur(
+        sigmaX: sigma * downscale,
+        sigmaY: sigma * downscale,
+        tileMode: TileMode.clamp,
+      ),
+  );
+  final picture = recorder.endRecording();
+  try {
+    return await picture.toImage(dst.width.round(), dst.height.round());
+  } finally {
+    picture.dispose();
+  }
+}
+
 void paintWallpaper(Canvas canvas, Rect rect, WallpaperFrame frame) {
   if (rect.isEmpty) return;
   final image = frame.image;

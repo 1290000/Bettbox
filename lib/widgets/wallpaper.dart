@@ -104,10 +104,12 @@ class _WallpaperOpacity extends InheritedWidget {
 class _WallpaperSurface extends InheritedWidget {
   final WallpaperFrame? frame;
   final ValueGetter<RenderBox?> box;
+  final WallpaperBlur? blur;
 
   const _WallpaperSurface({
     required this.frame,
     required this.box,
+    this.blur,
     required super.child,
   });
 
@@ -116,7 +118,7 @@ class _WallpaperSurface extends InheritedWidget {
 
   @override
   bool updateShouldNotify(_WallpaperSurface oldWidget) =>
-      oldWidget.frame != frame;
+      oldWidget.frame != frame || oldWidget.blur != blur;
 }
 
 class WallpaperBackdrop extends ConsumerStatefulWidget {
@@ -138,6 +140,9 @@ class WallpaperBackdrop extends ConsumerStatefulWidget {
 
 class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
   WallpaperFrame? _frame;
+  WallpaperBlur? _blur;
+  int _blurToken = 0;
+  ({ui.Image img, Offset focus, double sigma, Size size})? _blurKey;
 
   @override
   void initState() {
@@ -146,6 +151,10 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
     ref.listenManual(wallpaperProvider, (_, next) {
       setState(() => _apply(next));
     });
+    ref.listenManual(
+      themeSettingProvider.select((state) => state.wallpaper),
+      (_, _) => _scheduleBlur(),
+    );
   }
 
   @override
@@ -160,6 +169,7 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
     if (next == null || !widget.isEnabled) {
       image?.dispose();
       _frame = null;
+      _scheduleBlur();
       return;
     }
     final isSame = image != null && image.isCloneOf(next.image);
@@ -176,6 +186,79 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
       veil: next.veil,
       floors: next.floors,
     );
+    _scheduleBlur();
+  }
+
+  // 卡片/底栏实际使用的模糊 sigma（与 WallpaperScope.cardBlurSigmaOf 同门控）：
+  // 无壁纸或卡片全不透明时不模糊，否则为 0-100% 映射到 maxCardBlur。
+  double _blurSigma() {
+    final opacity = ref.read(wallpaperProvider)?.opacity;
+    if (opacity == null || opacity == 1) return 0;
+    return ref.read(themeSettingProvider).wallpaper.cardBlurValue * maxCardBlur;
+  }
+
+  void _scheduleBlur() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _syncBlur();
+    });
+  }
+
+  // 生成/复用唯一的预模糊纹理：key 不变则跳过；异步结果用 token 丢弃过期；
+  // 旧图等下一帧重建应用新纹理后再释放，避免绘制已 dispose 的图。
+  Future<void> _syncBlur() async {
+    final frame = _frame;
+    final size = _findBox()?.size ?? Size.zero;
+    final sigma = _blurSigma();
+    if (frame == null || sigma <= 0 || size.isEmpty) {
+      final old = _blur;
+      _blurKey = null;
+      if (old != null) setState(() => _blur = null);
+      _disposeBlurLater(old);
+      return;
+    }
+    final key = (
+      img: frame.image,
+      focus: frame.focus,
+      sigma: sigma,
+      size: size,
+    );
+    final previous = _blurKey;
+    if (previous != null &&
+        identical(previous.img, key.img) &&
+        previous.focus == key.focus &&
+        previous.sigma == key.sigma &&
+        previous.size == key.size) {
+      return;
+    }
+    final token = ++_blurToken;
+    _blurKey = key;
+    final ui.Image image;
+    try {
+      image = await renderBlurredWallpaper(
+        source: frame.image,
+        backdropSize: size,
+        focus: frame.focus,
+        sigma: sigma,
+        downscale: 0.5,
+      );
+    } catch (_) {
+      // 源图可能被并发的壁纸切换释放；忽略本次，下一次变更会重新调度。
+      return;
+    }
+    if (token != _blurToken || !mounted) {
+      image.dispose();
+      return;
+    }
+    final old = _blur;
+    setState(() {
+      _blur = WallpaperBlur(image: image, scale: 0.5, sigma: sigma);
+    });
+    _disposeBlurLater(old);
+  }
+
+  void _disposeBlurLater(WallpaperBlur? blur) {
+    if (blur == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) => blur.image.dispose());
   }
 
   RenderBox? _findBox() {
@@ -186,7 +269,14 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
   @override
   void dispose() {
     _frame?.image.dispose();
+    _blur?.image.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _scheduleBlur();
   }
 
   @override
@@ -196,6 +286,7 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
     return _WallpaperSurface(
       frame: frame ?? parent?.frame,
       box: parent?.box ?? _findBox,
+      blur: _blur ?? parent?.blur,
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -228,6 +319,7 @@ class WallpaperGate extends StatelessWidget {
     return _WallpaperSurface(
       frame: isEnabled ? surface?.frame : null,
       box: surface?.box ?? () => null,
+      blur: isEnabled ? surface?.blur : null,
       child: child,
     );
   }
@@ -382,7 +474,8 @@ class WallpaperPatch extends SingleChildRenderObjectWidget {
       ..frame = surface?.frame
       ..box = surface?.box
       ..radius = radius
-      ..blur = blur;
+      ..blur = blur
+      ..blurTexture = surface?.blur;
   }
 
   @override
@@ -402,6 +495,7 @@ class WallpaperPatch extends SingleChildRenderObjectWidget {
 class RenderWallpaperPatch extends RenderProxyBox {
   WallpaperFrame? _frame;
   ValueGetter<RenderBox?>? _box;
+  WallpaperBlur? _blurTexture;
   double _radius = 0;
   double _blur = 0;
 
@@ -429,6 +523,12 @@ class RenderWallpaperPatch extends RenderProxyBox {
     markNeedsPaint();
   }
 
+  set blurTexture(WallpaperBlur? value) {
+    if (identical(_blurTexture, value)) return;
+    _blurTexture = value;
+    markNeedsPaint();
+  }
+
   @override
   void paint(PaintingContext context, Offset offset) {
     final frame = _frame;
@@ -436,84 +536,115 @@ class RenderWallpaperPatch extends RenderProxyBox {
     if (frame != null && backdrop != null && backdrop.hasSize) {
       final canvas = context.canvas;
       final origin = localToGlobal(Offset.zero, ancestor: backdrop);
-      final rect = (offset - origin) & backdrop.size;
-      final image = frame.image;
-      final imageSize = Size(image.width.toDouble(), image.height.toDouble());
-      final stops = frame.stops;
+      final backdropRect = (offset - origin) & backdrop.size;
+      final cardRect = offset & size;
+      final texture = _blurTexture;
       canvas
         ..save()
         ..clipRSuperellipse(
-          RSuperellipse.fromRectAndRadius(
-            offset & size,
-            Radius.circular(_radius),
-          ),
+          RSuperellipse.fromRectAndRadius(cardRect, Radius.circular(_radius)),
         );
-      if (_blur > 0) {
-        // 参考 BiliPai 的降采样思路：在缩小后的坐标系里绘制并模糊，再放大回原尺寸，
-        // 模糊像素量降为 1/downscale²，开销明显更低，视觉基本一致。
-        const downscale = 0.5;
-        canvas.scale(1 / downscale);
-        final scaled = Rect.fromLTWH(
-          rect.left * downscale,
-          rect.top * downscale,
-          rect.width * downscale,
-          rect.height * downscale,
-        );
-        final source = wallpaperSourceRect(imageSize, scaled.size, frame.focus);
-        canvas.drawImageRect(
-          image,
-          source,
-          scaled,
-          Paint()
-            ..filterQuality = FilterQuality.low
-            ..imageFilter = ui.ImageFilter.blur(
-              sigmaX: _blur * downscale,
-              sigmaY: _blur * downscale,
-              tileMode: TileMode.mirror,
-            ),
-        );
-        if (stops.isNotEmpty) {
-          canvas.drawRect(
-            scaled,
-            Paint()
-              ..shader = ui.Gradient.linear(
-                scaled.topLeft,
-                scaled.bottomLeft,
-                [
-                  for (final stop in stops)
-                    frame.page.withValues(alpha: stop.alpha),
-                ],
-                [for (final stop in stops) stop.at],
-              ),
-          );
-        }
+      if (_blur > 0 && texture != null) {
+        _paintTexture(canvas, texture, origin, cardRect);
       } else {
-        final source = wallpaperSourceRect(imageSize, rect.size, frame.focus);
-        canvas.drawImageRect(
-          image,
-          source,
-          rect,
-          Paint()..filterQuality = FilterQuality.medium,
-        );
-        if (stops.isNotEmpty) {
-          canvas.drawRect(
-            rect,
-            Paint()
-              ..shader = ui.Gradient.linear(
-                rect.topLeft,
-                rect.bottomLeft,
-                [
-                  for (final stop in stops)
-                    frame.page.withValues(alpha: stop.alpha),
-                ],
-                [for (final stop in stops) stop.at],
-              ),
-          );
-        }
+        _paintRealtime(canvas, frame, backdropRect);
+      }
+      final stops = frame.stops;
+      if (stops.isNotEmpty) {
+        _paintStops(canvas, backdropRect, frame);
       }
       canvas.restore();
     }
     super.paint(context, offset);
+  }
+
+  // 预模糊纹理共享采样：从唯一的模糊图取卡片对应子矩形，一次 blit，
+  // 无实时模糊、无全屏绘制；整图已模糊，边界即真实模糊，无缝且铺满卡片。
+  void _paintTexture(
+    Canvas canvas,
+    WallpaperBlur texture,
+    Offset origin,
+    Rect cardRect,
+  ) {
+    final k = texture.scale;
+    final textureSize = Size(
+      texture.image.width.toDouble(),
+      texture.image.height.toDouble(),
+    );
+    final width = math.min(size.width * k, textureSize.width);
+    final height = math.min(size.height * k, textureSize.height);
+    final left = (origin.dx * k)
+        .clamp(0.0, math.max(0.0, textureSize.width - width))
+        .toDouble();
+    final top = (origin.dy * k)
+        .clamp(0.0, math.max(0.0, textureSize.height - height))
+        .toDouble();
+    final source = Rect.fromLTWH(left, top, width, height);
+    canvas.drawImageRect(
+      texture.image,
+      source,
+      cardRect,
+      Paint()..filterQuality = FilterQuality.low,
+    );
+  }
+
+  // 回退路径：纹理尚未生成时，沿用「整幅壁纸按背景原点对齐再裁剪」的绘制逻辑。
+  void _paintRealtime(Canvas canvas, WallpaperFrame frame, Rect backdropRect) {
+    final image = frame.image;
+    final imageSize = Size(image.width.toDouble(), image.height.toDouble());
+    if (_blur > 0) {
+      const downscale = 0.5;
+      canvas.save();
+      canvas.scale(1 / downscale);
+      final scaled = Rect.fromLTWH(
+        backdropRect.left * downscale,
+        backdropRect.top * downscale,
+        backdropRect.width * downscale,
+        backdropRect.height * downscale,
+      );
+      final source = wallpaperSourceRect(imageSize, scaled.size, frame.focus);
+      canvas.drawImageRect(
+        image,
+        source,
+        scaled,
+        Paint()
+          ..filterQuality = FilterQuality.low
+          ..imageFilter = ui.ImageFilter.blur(
+            sigmaX: _blur * downscale,
+            sigmaY: _blur * downscale,
+            tileMode: TileMode.mirror,
+          ),
+      );
+      canvas.restore();
+    } else {
+      final source = wallpaperSourceRect(
+        imageSize,
+        backdropRect.size,
+        frame.focus,
+      );
+      canvas.drawImageRect(
+        image,
+        source,
+        backdropRect,
+        Paint()..filterQuality = FilterQuality.medium,
+      );
+    }
+  }
+
+  void _paintStops(Canvas canvas, Rect rect, WallpaperFrame frame) {
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..shader = ui.Gradient.linear(
+          rect.topLeft,
+          rect.bottomLeft,
+          [
+            for (final stop in frame.stops)
+              frame.page.withValues(alpha: stop.alpha),
+          ],
+          [for (final stop in frame.stops) stop.at],
+        ),
+    );
   }
 }
 

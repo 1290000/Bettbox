@@ -1008,6 +1008,7 @@ Widget generateListView(List<Widget> items, {bool shrinkWrap = false}) {
 
       return ListView.builder(
         shrinkWrap: shrinkWrap,
+        addRepaintBoundaries: false,
         padding: EdgeInsets.only(bottom: 24 + bottomPadding, top: 8 + rise),
         itemCount: cleanItems.length,
         itemBuilder: (context, index) {
