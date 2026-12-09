@@ -384,7 +384,6 @@ class WallpaperFab extends ConsumerWidget {
       isEnabled: WallpaperScope.translucencyOf(context) != null,
       child: WallpaperPatch(
         radius: isPlain ? wallpaperFabRadius : _radius,
-        // FAB 同样接入卡片模糊（同一 sigma 门控/上限）：无壁纸或全不透明时为 0，自然不模糊。
         blur: WallpaperScope.cardBlurSigmaOf(context),
         child: isPlain
             ? child
@@ -581,8 +580,18 @@ class RenderWallpaperPatch extends RenderProxyBox {
     final backdrop = _box?.call();
     if (frame != null && backdrop != null && backdrop.hasSize) {
       final canvas = context.canvas;
-      final origin = localToGlobal(Offset.zero, ancestor: backdrop);
-      final backdropRect = (offset - origin) & backdrop.size;
+      // 关键：用「全局屏幕坐标」计算卡片相对壁纸背景的位置，避免滚动/嵌套容器下
+      // offset-origin 相对坐标算错（会放大错位/只糊一截）。
+      final cardGlobal = localToGlobal(Offset.zero);
+      final backdropGlobal = backdrop.localToGlobal(Offset.zero);
+      final dx = cardGlobal.dx - backdropGlobal.dx;
+      final dy = cardGlobal.dy - backdropGlobal.dy;
+      final backdropRect = Rect.fromLTWH(
+        -dx,
+        -dy,
+        backdrop.size.width,
+        backdrop.size.height,
+      );
       final cardRect = offset & size;
       final texture = _blurTexture;
       canvas
@@ -591,7 +600,7 @@ class RenderWallpaperPatch extends RenderProxyBox {
           RSuperellipse.fromRectAndRadius(cardRect, Radius.circular(_radius)),
         );
       if (_blur > 0 && _useTexture && texture != null) {
-        _paintTexture(canvas, texture, backdropRect);
+        _paintTexture(canvas, texture, dx, dy, cardRect);
       } else {
         _paintRealtime(canvas, frame, backdropRect);
       }
@@ -604,18 +613,33 @@ class RenderWallpaperPatch extends RenderProxyBox {
     super.paint(context, offset);
   }
 
-  // 预模糊纹理：整张模糊图已按「壁纸 cover-fit 到 backdrop」生成，直接按背景原点
-  // 对齐铺满到 backdropRect（与 sharp/实时路径同一映射），再由卡片圆角裁剪。
-  // 低分辨率纹理放大填满 → 廉价 blit，且与背景壁纸严格对齐、铺满无缺口。
-  void _paintTexture(Canvas canvas, WallpaperBlur texture, Rect backdropRect) {
+  // 预模糊纹理：从「整幅壁纸 cover-fit 后按 0.5 降采样」的纹理里，按卡片在屏幕上的
+  // 真实位置取出对应子矩形，铺满卡片。每帧仅一次 drawImageRect（blit），无实时高斯。
+  void _paintTexture(
+    Canvas canvas,
+    WallpaperBlur texture,
+    double dx,
+    double dy,
+    Rect cardRect,
+  ) {
+    final k = texture.scale;
     final textureSize = Size(
       texture.image.width.toDouble(),
       texture.image.height.toDouble(),
     );
+    final width = (size.width * k).clamp(0.0, textureSize.width);
+    final height = (size.height * k).clamp(0.0, textureSize.height);
+    if (width <= 0 || height <= 0) return;
+    final left = (dx * k)
+        .clamp(0.0, math.max(0.0, textureSize.width - width))
+        .toDouble();
+    final top = (dy * k)
+        .clamp(0.0, math.max(0.0, textureSize.height - height))
+        .toDouble();
     canvas.drawImageRect(
       texture.image,
-      Offset.zero & textureSize,
-      backdropRect,
+      Rect.fromLTWH(left, top, width, height),
+      cardRect,
       Paint()..filterQuality = FilterQuality.low,
     );
   }
