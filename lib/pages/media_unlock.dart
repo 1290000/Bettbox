@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:bett_box/clash/clash.dart';
 import 'package:bett_box/common/common.dart';
@@ -265,31 +264,6 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
     );
   }
 
-  /// 按「卡片模糊」设置包裹 [child]：与 CommonCard 一致的 compositor 级
-  /// 实时背景模糊（[BackdropFilter.grouped] 自动以真实壁纸为 backdrop），
-  /// 并裁剪到 [borderRadius]。
-  /// 无壁纸或模糊为 0% 时（[WallpaperScope.cardBlurSigmaOf] 返回 0）
-  /// 直接返回 [child]，不新增任何裁剪/滤镜图层。
-  Widget _withCardBlur(
-    BuildContext context,
-    Widget child,
-    BorderRadius borderRadius,
-  ) {
-    final sigma = WallpaperScope.cardBlurSigmaOf(context);
-    if (sigma <= 0) return child;
-    return ClipRSuperellipse(
-      borderRadius: borderRadius,
-      child: BackdropFilter.grouped(
-        filter: ui.ImageFilter.blur(
-          sigmaX: sigma,
-          sigmaY: sigma,
-          tileMode: ui.TileMode.mirror,
-        ),
-        child: child,
-      ),
-    );
-  }
-
   Widget _buildSummaryCard(
     int unlocked,
     int blocked,
@@ -297,68 +271,40 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
     bool isStreaming = false,
   }) {
     final isLight = context.colorScheme.brightness == Brightness.light;
-    final translucency = WallpaperScope.translucencyOf(context);
-    final cardColor = isLight
-        ? context.colorScheme.surfaceContainerLowest
-        : context.colorScheme.surfaceContainerHigh;
-    final borderRadius = BorderRadius.circular(20);
-    // margin 必须放在模糊裁剪之外：Container 的尺寸包含 margin，
-    // 若把 Clip/BackdropFilter 套在带 margin 的 Container 上，模糊会溢出到
-    // 卡片四周留白、圆角也会落在 margin 外框角上（与 CommonCard 不一致）。
-    final card = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      decoration: BoxDecoration(
-        color: translucency != null
-            ? cardColor.withValues(alpha: translucency)
-            : cardColor,
-        borderRadius: borderRadius,
-        border: Border.all(
-          color: context.colorScheme.outlineVariant.withValues(
-            alpha: isLight ? 0.45 : 0.25,
-          ),
-        ),
-      ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceAround,
-        children: [
-          _buildSummaryItem(
-            isStreaming
-                ? appLocalizations.mediaUnlocked
-                : appLocalizations.unlocked,
-            '$unlocked',
-            mediaUnlockGreen,
-          ),
-          Container(
-            height: 24,
-            width: 1,
-            color: context.colorScheme.outlineVariant.withValues(
-              alpha: isLight ? 0.45 : 0.25,
-            ),
-          ),
-          _buildSummaryItem(
-            appLocalizations.notUnlocked,
-            '$blocked',
-            context.colorScheme.error,
-          ),
-          Container(
-            height: 24,
-            width: 1,
-            color: context.colorScheme.outlineVariant.withValues(
-              alpha: isLight ? 0.45 : 0.25,
-            ),
-          ),
-          _buildSummaryItem(
-            appLocalizations.other,
-            '$other',
-            mediaUnlockOrange,
-          ),
-        ],
-      ),
+    final dividerColor = context.colorScheme.outlineVariant.withValues(
+      alpha: isLight ? 0.45 : 0.25,
     );
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-      child: _withCardBlur(context, card, borderRadius),
+      child: CardSurface(
+        radius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceAround,
+          children: [
+            _buildSummaryItem(
+              isStreaming
+                  ? appLocalizations.mediaUnlocked
+                  : appLocalizations.unlocked,
+              '$unlocked',
+              mediaUnlockGreen,
+            ),
+            Container(height: 24, width: 1, color: dividerColor),
+            _buildSummaryItem(
+              appLocalizations.notUnlocked,
+              '$blocked',
+              context.colorScheme.error,
+            ),
+            Container(height: 24, width: 1, color: dividerColor),
+            _buildSummaryItem(
+              appLocalizations.other,
+              '$other',
+              mediaUnlockOrange,
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -433,22 +379,11 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
     final showWarp = !isChinaCategory && showExtraDetails && isWarp;
     final showIp = showExtraDetails && ip != null && ip.isNotEmpty ? ip : null;
 
-    final translucency = WallpaperScope.translucencyOf(context);
-    final cardColor = isLight
-        ? context.colorScheme.surfaceContainerLowest
-        : context.colorScheme.surfaceContainerHigh;
-    final borderRadius = BorderRadius.circular(16);
-
-    // margin 放到模糊裁剪之外（见 _buildSummaryCard 同样处理），
-    // 保证 clip/blur 恰好等于卡片矩形。
-    final card = Container(
+    // 统一使用 [CardSurface]（底色/圆角/壁纸边框/实时模糊），margin 由外层
+    // Padding 承担，保证 clip/blur 恰好等于卡片矩形。
+    final card = CardSurface(
+      radius: 16,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(
-        color: translucency != null
-            ? cardColor.withValues(alpha: translucency)
-            : cardColor,
-        borderRadius: borderRadius,
-      ),
       child: Row(
         children: [
           Container(
@@ -644,7 +579,7 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
       key: ValueKey(platform),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-        child: _withCardBlur(context, card, borderRadius),
+        child: card,
       ),
     );
   }

@@ -771,13 +771,17 @@ class ContinuousListItem extends StatelessWidget {
     //   Padding(horizontal: inset) 让被裁剪区域 == _frame，
     //   并把 frame 的 inset 置 0（child 约束/尺寸完全等价，见 _computeLayout）。
     final sigma = WallpaperScope.cardBlurSigmaOf(context);
+    final translucency = WallpaperScope.translucencyOf(context);
     final frame = _ContinuousItemFrame(
       inset: sigma > 0 ? 0 : _ContinuousItemFrame.horizontalInset,
-      color: context.colorScheme.cardColor.withValues(
-        alpha: WallpaperScope.translucencyOf(context),
-      ),
+      color: context.colorScheme.cardColor.withValues(alpha: translucency),
       borderRadius: borderRadius,
       dividerColor: isLast ? null : dividerColor,
+      // 壁纸下补统一卡片边框（仅画分组外框：首行画上边、末行画下边、
+      // 每行都画左右边），与 CommonCard / CardSurface 观感一致。
+      side: translucency != null
+          ? WallpaperScope.borderSideOf(context.colorScheme)
+          : null,
       child: Material(type: MaterialType.transparency, child: child),
     );
 
@@ -810,6 +814,11 @@ class _ContinuousItemFrame extends SingleChildRenderObjectWidget {
   final BorderRadius borderRadius;
   final Color? dividerColor;
 
+  /// 分组外框边框；为 null 时不绘制边框（无壁纸/不需要外框）。
+  ///
+  /// 只画「外框」：首行画上边、末行画下边、每行都画左右边，中段行只画左右边。
+  final BorderSide? side;
+
   /// 卡片背景相对 RenderBox 的左右缩进。
   ///
   /// 常规情况下为 [horizontalInset]；当外层已用 `Padding(horizontal: inset)`
@@ -820,13 +829,20 @@ class _ContinuousItemFrame extends SingleChildRenderObjectWidget {
     required this.color,
     required this.borderRadius,
     required this.dividerColor,
+    this.side,
     this.inset = horizontalInset,
     super.child,
   });
 
   @override
   RenderObject createRenderObject(BuildContext context) {
-    return _RenderContinuousItemFrame(color, borderRadius, dividerColor, inset);
+    return _RenderContinuousItemFrame(
+      color,
+      borderRadius,
+      dividerColor,
+      inset,
+      side,
+    );
   }
 
   @override
@@ -838,7 +854,8 @@ class _ContinuousItemFrame extends SingleChildRenderObjectWidget {
       ..color = color
       ..borderRadius = borderRadius
       ..dividerColor = dividerColor
-      ..inset = inset;
+      ..inset = inset
+      ..side = side;
   }
 }
 
@@ -850,12 +867,14 @@ class _RenderContinuousItemFrame extends RenderShiftedBox {
   BorderRadius _borderRadius;
   Color? _dividerColor;
   double _inset;
+  BorderSide? _side;
 
   _RenderContinuousItemFrame(
     this._color,
     this._borderRadius,
     this._dividerColor,
     this._inset,
+    this._side,
   ) : super(null);
 
   set color(Color value) {
@@ -880,6 +899,12 @@ class _RenderContinuousItemFrame extends RenderShiftedBox {
     if (value == _inset) return;
     _inset = value;
     markNeedsLayout();
+  }
+
+  set side(BorderSide? value) {
+    if (value == _side) return;
+    _side = value;
+    markNeedsPaint();
   }
 
   ({Size size, Size child, Offset offset}) _computeLayout(
@@ -954,8 +979,100 @@ class _RenderContinuousItemFrame extends RenderShiftedBox {
 
   Rect get _frame => Rect.fromLTRB(_inset, 0, size.width - _inset, size.height);
 
+  /// 边框描边路径。StrokeAlign 按 [BorderSide.strokeAlign] 折算到 `_frame` 内侧。
+  Rect get _borderRect {
+    final side = _side;
+    if (side == null) return _frame;
+    final align = side.strokeAlign;
+    final delta = align == BorderSide.strokeAlignInside
+        ? side.width / 2
+        : (align == BorderSide.strokeAlignOutside ? -side.width / 2 : 0.0);
+    return _frame.deflate(delta);
+  }
+
+  static void _corner(Path path, Offset end, Radius radius) {
+    if (radius.x <= 0 || radius.y <= 0) {
+      path.lineTo(end.dx, end.dy);
+      return;
+    }
+    path.arcToPoint(end, radius: radius, clockwise: true);
+  }
+
+  /// 分组外框路径：只包含当前行应画的外框边。
+  ///
+  /// * 单行（上下都有圆角）：完整闭合轮廓；
+  /// * 首行（上圆角）：左边 + 上边 + 右边，下边留空交给下一行拼接；
+  /// * 末行（下圆角）：右边 + 下边 + 左边，上边留空；
+  /// * 中段行（无圆角）：仅左右两条竖边，保证分组左右外框连续。
+  Path _buildBorderPath(Rect rect) {
+    final radius = _borderRadius;
+    final tl = radius.topLeft;
+    final tr = radius.topRight;
+    final br = radius.bottomRight;
+    final bl = radius.bottomLeft;
+    final hasTop = tl.x > 0 || tl.y > 0 || tr.x > 0 || tr.y > 0;
+    final hasBottom = bl.x > 0 || bl.y > 0 || br.x > 0 || br.y > 0;
+    final path = Path();
+    if (hasTop && hasBottom) {
+      path.moveTo(rect.left + bl.x, rect.bottom);
+      _corner(path, Offset(rect.left, rect.bottom - bl.y), bl);
+      path.lineTo(rect.left, rect.top + tl.y);
+      _corner(path, Offset(rect.left + tl.x, rect.top), tl);
+      path.lineTo(rect.right - tr.x, rect.top);
+      _corner(path, Offset(rect.right, rect.top + tr.y), tr);
+      path.lineTo(rect.right, rect.bottom - br.y);
+      _corner(path, Offset(rect.right - br.x, rect.bottom), br);
+      path.close();
+      return path;
+    }
+    if (hasTop) {
+      path.moveTo(rect.left, rect.bottom);
+      path.lineTo(rect.left, rect.top + tl.y);
+      _corner(path, Offset(rect.left + tl.x, rect.top), tl);
+      path.lineTo(rect.right - tr.x, rect.top);
+      _corner(path, Offset(rect.right, rect.top + tr.y), tr);
+      path.lineTo(rect.right, rect.bottom);
+      return path;
+    }
+    if (hasBottom) {
+      path.moveTo(rect.right, rect.top);
+      path.lineTo(rect.right, rect.bottom - br.y);
+      _corner(path, Offset(rect.right - br.x, rect.bottom), br);
+      path.lineTo(rect.left + bl.x, rect.bottom);
+      _corner(path, Offset(rect.left, rect.bottom - bl.y), bl);
+      path.lineTo(rect.left, rect.top);
+      return path;
+    }
+    path.moveTo(rect.left, rect.top);
+    path.lineTo(rect.left, rect.bottom);
+    path.moveTo(rect.right, rect.top);
+    path.lineTo(rect.right, rect.bottom);
+    return path;
+  }
+
+  void _paintBorder(PaintingContext context, Offset offset) {
+    final side = _side;
+    if (side == null || side.style == BorderStyle.none || side.width <= 0) {
+      return;
+    }
+    final path = _buildBorderPath(_borderRect);
+    context.canvas.drawPath(
+      path.shift(offset),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = side.width
+        ..strokeJoin = StrokeJoin.round
+        ..color = side.color,
+    );
+  }
+
   void _paintContent(PaintingContext context, Offset offset) {
     super.paint(context, offset);
+    _paintDivider(context, offset);
+    _paintBorder(context, offset);
+  }
+
+  void _paintDivider(PaintingContext context, Offset offset) {
     final dividerColor = _dividerColor;
     if (dividerColor == null) return;
     final frame = _frame;

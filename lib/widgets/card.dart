@@ -295,6 +295,86 @@ class CommonCard extends StatelessWidget {
   }
 }
 
+/// 统一卡片表面层：全库共用的「底色 + 超级椭圆圆角 + 壁纸边框 + 实时背景模糊」。
+///
+/// 与 [CommonCard] 共享同一套壁纸语义，供非交互的自定义卡片（统计条、列表行、
+/// 分组容器等）复用，避免各页面各写一套 fill/border/blur 造成观感不一致：
+/// * 底色默认为 [ColorScheme.cardColor]，壁纸下其 alpha 由
+///   [WallpaperScope.translucencyOf] 决定；无壁纸时保持完全不透明。
+/// * 壁纸下绘制 [WallpaperScope.borderSideOf] 高光边框（可用 [border] 关闭）。
+/// * 壁纸下按 [WallpaperScope.cardBlurSigmaOf] 做 compositor 级实时背景模糊，
+///   其 filter 参数与 [CommonCard] 完全一致，引擎会合并为单次背景捕获/模糊。
+class CardSurface extends StatelessWidget {
+  const CardSurface({
+    super.key,
+    required this.child,
+    this.radius = 20,
+    this.padding,
+    this.color,
+    this.border = true,
+    this.enableBlur = true,
+  });
+
+  /// 卡片内容。
+  final Widget child;
+
+  /// 圆角半径。
+  final double radius;
+
+  /// 内容内边距。
+  final EdgeInsetsGeometry? padding;
+
+  /// 底色，默认为 [ColorScheme.cardColor]。
+  final Color? color;
+
+  /// 是否绘制壁纸边框（仅在壁纸下可见）。
+  final bool border;
+
+  /// 是否启用实时背景模糊（仅在壁纸下生效）。
+  final bool enableBlur;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = context.colorScheme;
+    final translucency = WallpaperScope.translucencyOf(context);
+    final sigma = enableBlur ? WallpaperScope.cardBlurSigmaOf(context) : 0.0;
+    final baseColor = color ?? colorScheme.cardColor;
+    final backgroundColor = translucency == null
+        ? baseColor
+        : baseColor.withValues(alpha: translucency);
+
+    Widget content = Padding(padding: padding ?? EdgeInsets.zero, child: child);
+
+    if (sigma > 0) {
+      // clip 到卡片圆角，保证模糊不会溢出到卡片之外的留白/沟槽。
+      content = ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(radius),
+        child: BackdropFilter.grouped(
+          filter: ui.ImageFilter.blur(
+            sigmaX: sigma,
+            sigmaY: sigma,
+            tileMode: ui.TileMode.mirror,
+          ),
+          child: content,
+        ),
+      );
+    }
+
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        color: backgroundColor,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(radius),
+          side: (border && translucency != null)
+              ? WallpaperScope.borderSideOf(colorScheme)
+              : BorderSide.none,
+        ),
+      ),
+      child: content,
+    );
+  }
+}
+
 class _CardPressScale extends StatefulWidget {
   const _CardPressScale({required this.builder});
 
