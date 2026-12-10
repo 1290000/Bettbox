@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:bett_box/common/common.dart';
@@ -11,6 +13,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path_provider/path_provider.dart';
 
 /// 「预模糊壁纸纹理」POC 的**全局**默认开关（编译期注入）。
 ///
@@ -232,6 +235,7 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
       navBar: next.navBar,
       veil: next.veil,
       floors: next.floors,
+      cacheKey: next.cacheKey,
     );
   }
 
@@ -275,6 +279,7 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
       size: hasLayout ? renderBox.size : Size.zero,
       sigma: sigma,
       devicePixelRatio: devicePixelRatio,
+      cacheKey: frame?.cacheKey ?? '',
     );
   }
 
@@ -673,6 +678,12 @@ class WallpaperBlurTexture extends ChangeNotifier {
   double _requestedScale = 0;
   bool _dirty = false;
 
+  /// 由 [WallpaperFrame.cacheKey] 派生的磁盘缓存键（含纹理尺寸/sigma/dpr）。
+  String _diskKey = '';
+
+  /// 磁盘缓存（跨冷启动）：`<support>/wallpaper_blur_cache/<key>.png`。
+  final _WallpaperBlurDiskCache _cache = _WallpaperBlurDiskCache();
+
   /// 待回收的 `ui.Image`：延迟到帧末再 dispose，避免与当帧绘制竞争。
   final List<ui.Image> _retired = <ui.Image>[];
   bool _retireScheduled = false;
@@ -743,6 +754,7 @@ class WallpaperBlurTexture extends ChangeNotifier {
     required Size size,
     required double sigma,
     required double devicePixelRatio,
+    required String cacheKey,
   }) {
     if (_disposed) return;
     final scale = scaleFor(size, devicePixelRatio);
@@ -750,12 +762,21 @@ class WallpaperBlurTexture extends ChangeNotifier {
       _releaseSource();
       return;
     }
+    final textureSize = _textureSizeOf(size, scale);
+    final diskKey = buildBlurTextureCacheKey(
+      cacheKey: cacheKey,
+      width: textureSize.$1,
+      height: textureSize.$2,
+      sigma: sigma,
+      devicePixelRatio: devicePixelRatio,
+    );
     if (identical(_source, source) &&
         _focus == focus &&
         _page == page &&
         _size == size &&
         _requestedSigma == sigma &&
         _requestedScale == scale &&
+        _diskKey == diskKey &&
         _stops.length == stops.length) {
       return;
     }
@@ -768,12 +789,15 @@ class WallpaperBlurTexture extends ChangeNotifier {
     _size = size;
     _requestedSigma = sigma;
     _requestedScale = scale;
+    _diskKey = diskKey;
     _dirty = true;
     _schedule();
   }
 
   /// 不需要纹理了：立即作废（本帧 build 里随后创建的新 [WallpaperBlurScope]
   /// 会把 `texture == null` 下发给消费者，因此这里不需要 [notifyListeners]）。
+  ///
+  /// 0% / 无壁纸时走这里：**不读也不写磁盘缓存**。
   void _releaseSource() {
     if (_source == null && _image == null && !_dirty) return;
     final source = _source;
@@ -783,6 +807,7 @@ class WallpaperBlurTexture extends ChangeNotifier {
     _scale = 0;
     _backdropRect = Rect.zero;
     _dirty = false;
+    _diskKey = '';
     _timer?.cancel();
     _timer = null;
     _startupPending = false;
@@ -791,41 +816,80 @@ class WallpaperBlurTexture extends ChangeNotifier {
     _retire(image);
   }
 
+  /// 纹理像素尺寸（与 [_render] 用同一套公式，保证缓存键与文件尺寸一致）。
+  static (int, int) _textureSizeOf(Size size, double scale) => (
+    math.max(1, (size.width * scale).round()),
+    math.max(1, (size.height * scale).round()),
+  );
+
   void _schedule() {
     if (_disposed || _demand <= 0 || !_dirty || _source == null) return;
     if (_requestedSigma <= 0 || _requestedScale <= 0) return;
     if (_image != null) {
-      // 热更新（换壁纸 / 改 sigma / 尺寸变化）：120ms 去抖即可。
+      // 热更新（换壁纸 / 改 sigma / 尺寸变化）：120ms 去抖 + 先试磁盘缓存。
       _timer?.cancel();
       _timer = Timer(debounce, () {
         _timer = null;
-        unawaited(_generate());
+        unawaited(_loadCacheThenMaybeGenerate(generateDelay: Duration.zero));
       });
       return;
     }
     _scheduleStartup();
   }
 
-  /// **冷启动延后生成**：首帧只负责把 UI 搭起来，纹理推迟到「首帧画完 + startupDelay」，
-  /// 避免 `saveLayer + toImage` 在启动阶段与首屏/引擎初始化抢光栅线程与显存。
-  /// 期间消费者拿到的 `texture == null`，patch 用实时 `BackdropFilter.grouped` 兜底，
-  /// 纹理就绪后再 120ms 交叉淡入（见 `_WallpaperBlurLayer`）。
+  /// **冷启动 / 首次就绪**：先查磁盘缓存，未命中再延后生成。
+  ///
+  /// 命中缓存只需「读文件 + 解码 PNG」（不跑高斯），比生成便宜一个数量级，
+  /// 因此可以尽早换上（仍放在首帧之后的 post-frame，避免挡住首帧）。
   void _scheduleStartup() {
     if (_startupPending || _timer != null) return;
     _startupPending = true;
-    // 先等本帧（首帧）画完，再开始计时，保证延迟不是从 build 时刻算起。
+    // 先等本帧（首帧）画完，再开始干活，保证不占首帧。
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_disposed || !_startupPending) {
-        _startupPending = false;
-        return;
-      }
-      _timer = Timer(startupDelay, () {
-        _timer = null;
-        _startupPending = false;
-        if (_disposed || _demand <= 0 || !_dirty) return;
-        unawaited(_generate());
-      });
+      _startupPending = false;
+      if (_disposed) return;
+      unawaited(_loadCacheThenMaybeGenerate());
     });
+  }
+
+  /// 先尝试磁盘缓存；未命中再按 [generateDelay] 延后生成（冷启动 300ms、热更新 0）。
+  Future<void> _loadCacheThenMaybeGenerate({
+    Duration generateDelay = startupDelay,
+  }) async {
+    if (await _tryLoadFromCache()) return;
+    if (_disposed || _demand <= 0 || !_dirty || _source == null) return;
+    if (generateDelay <= Duration.zero) {
+      await _generate();
+      return;
+    }
+    _timer?.cancel();
+    _timer = Timer(generateDelay, () {
+      _timer = null;
+      unawaited(_generate());
+    });
+  }
+
+  /// 命中磁盘缓存 → 解码成 `ui.Image` 直接换上（不跑高斯）。
+  ///
+  /// 解码失败/文件损坏时 `_cache.load` 会删掉坏文件并返回 null → 上层回退生成并覆盖。
+  Future<bool> _tryLoadFromCache() async {
+    final key = _diskKey;
+    if (_disposed || key.isEmpty || _demand <= 0 || !_dirty) return false;
+    ui.Image? image;
+    try {
+      image = await _cache.load(key);
+    } catch (error) {
+      debugPrint('WallpaperBlurTexture: cache load failed: $error');
+      image = null;
+    }
+    if (image == null) return false;
+    if (_disposed || key != _diskKey) {
+      image.dispose();
+      return false;
+    }
+    _commit(image, _requestedScale, _size);
+    _dirty = false;
+    return true;
   }
 
   Future<void> _generate() async {
@@ -839,6 +903,7 @@ class WallpaperBlurTexture extends ChangeNotifier {
       size: _size,
       sigma: _requestedSigma,
       scale: _requestedScale,
+      diskKey: _diskKey,
     );
     _dirty = false;
     final ticket = ++_ticket;
@@ -857,12 +922,30 @@ class WallpaperBlurTexture extends ChangeNotifier {
       next.dispose();
       return;
     }
+    _commit(next, request.scale, request.size);
+    // 异步落盘（PNG 编码 + 写文件），延后一点避免与交叉淡入那几帧抢时间。
+    _saveToCacheLater(request.diskKey, next);
+  }
+
+  /// 把一张纹理交给「当前」显示，并作废所有在途的生成/加载。
+  void _commit(ui.Image image, double scale, Size size) {
     _retire(_image);
-    _image = next;
-    _scale = request.scale;
-    _backdropRect = Offset.zero & request.size;
+    _image = image;
+    _scale = scale;
+    _backdropRect = Offset.zero & size;
     _generation++;
+    // 作废在途任务：只有最新一次提交能生效。
+    _ticket++;
     notifyListeners();
+  }
+
+  /// 生成成功后异步写缓存（失败静默，不影响功能）。
+  void _saveToCacheLater(String key, ui.Image image) {
+    if (key.isEmpty) return;
+    Future<void>.delayed(const Duration(milliseconds: 800), () async {
+      if (_disposed) return;
+      await _cache.save(key, image);
+    });
   }
 
   /// 把壁纸帧按 [WallpaperBlurTexture.resolution] 降采样后一次性高斯成纹理。
@@ -873,8 +956,7 @@ class WallpaperBlurTexture extends ChangeNotifier {
   /// 最外圈像素延伸，不会出现模糊暗角。
   Future<ui.Image> _render(_BlurRequest request) async {
     final scale = request.scale;
-    final width = math.max(1, (request.size.width * scale).round());
-    final height = math.max(1, (request.size.height * scale).round());
+    final (width, height) = _textureSizeOf(request.size, scale);
     final bounds = Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble());
     final sigma = (request.sigma * scale).clamp(0.0, 200.0);
     final imageSize = Size(
@@ -969,7 +1051,143 @@ typedef _BlurRequest = ({
   Size size,
   double sigma,
   double scale,
+
+  /// 本次生成结果对应的磁盘缓存键（生成成功后按它落盘）。
+  String diskKey,
 });
+
+/// 磁盘缓存键：`hash(cacheKey | 纹理像素宽高 | sigma | dpr)`。
+///
+/// 纹理像素宽高已经隐含了 backdrop 逻辑尺寸与 dpr，这里再把 sigma 与 dpr 显式并入，
+/// 保证「尺寸 / 模糊强度 / 屏幕密度」任一变化都会换 key。
+String buildBlurTextureCacheKey({
+  required String cacheKey,
+  required int width,
+  required int height,
+  required double sigma,
+  required double devicePixelRatio,
+}) => stableDigest(
+  '$cacheKey|${width}x$height'
+  '|sigma=${sigma.toStringAsFixed(3)}'
+  '|dpr=${devicePixelRatio.toStringAsFixed(2)}',
+  length: 32,
+);
+
+/// 预模糊纹理的**磁盘缓存**（跨冷启动）。
+///
+/// * 目录：`getApplicationSupportDirectory()/wallpaper_blur_cache/<key>.png`
+///   —— 用 Application Support 而不是系统 temp，避免被系统随手清掉；
+/// * LRU 只保留最近 [_maxEntries] 个（按文件 mtime，命中即刷新 mtime）；
+/// * 任何 IO/解码失败都静默降级为「当作未命中」，不影响功能。
+class _WallpaperBlurDiskCache {
+  /// 保留的缓存条目数。
+  static const int _maxEntries = 3;
+  static const String _folderName = 'wallpaper_blur_cache';
+
+  Future<Directory?>? _directory;
+
+  Future<Directory?> _resolveDirectory() async {
+    final pending = _directory ??= _createDirectory();
+    try {
+      return await pending;
+    } catch (error) {
+      // 首次失败（例如插件未就绪）后允许重试。
+      _directory = null;
+      debugPrint('WallpaperBlurTexture: cache dir failed: $error');
+      return null;
+    }
+  }
+
+  Future<Directory> _createDirectory() async {
+    final support = await getApplicationSupportDirectory();
+    final directory = Directory(
+      '${support.path}${Platform.pathSeparator}$_folderName',
+    );
+    if (!await directory.exists()) {
+      await directory.create(recursive: true);
+    }
+    return directory;
+  }
+
+  File _fileOf(Directory directory, String key) =>
+      File('${directory.path}${Platform.pathSeparator}$key.png');
+
+  /// 读缓存；不存在/损坏返回 null（损坏时顺手删掉，让上层重新生成并覆盖）。
+  Future<ui.Image?> load(String key) async {
+    final directory = await _resolveDirectory();
+    if (directory == null) return null;
+    final file = _fileOf(directory, key);
+    try {
+      if (!await file.exists()) return null;
+      final bytes = await file.readAsBytes();
+      if (bytes.isEmpty) return null;
+      final image = await _decodePng(bytes);
+      // 命中即刷新 mtime，作为 LRU 的「最近使用」标记。
+      try {
+        await file.setLastModified(DateTime.now());
+      } catch (_) {
+        // 刷新 mtime 失败不影响命中。
+      }
+      return image;
+    } catch (error) {
+      debugPrint('WallpaperBlurTexture: cache decode failed: $error');
+      try {
+        await file.delete();
+      } catch (_) {
+        // 删除失败无所谓，下次还会当作未命中。
+      }
+      return null;
+    }
+  }
+
+  /// 写缓存并做 LRU 淘汰（异步、失败静默）。
+  Future<void> save(String key, ui.Image image) async {
+    final directory = await _resolveDirectory();
+    if (directory == null) return;
+    try {
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (data == null) return;
+      final bytes = data.buffer.asUint8List(
+        data.offsetInBytes,
+        data.lengthInBytes,
+      );
+      await _fileOf(directory, key).writeAsBytes(bytes, flush: true);
+      await _prune(directory);
+    } catch (error) {
+      debugPrint('WallpaperBlurTexture: cache save failed: $error');
+    }
+  }
+
+  Future<ui.Image> _decodePng(Uint8List bytes) async {
+    final codec = await ui.instantiateImageCodec(bytes);
+    try {
+      return (await codec.getNextFrame()).image;
+    } finally {
+      codec.dispose();
+    }
+  }
+
+  Future<void> _prune(Directory directory) async {
+    try {
+      final entries = <(File, DateTime)>[];
+      await for (final entity in directory.list()) {
+        if (entity is! File || !entity.path.endsWith('.png')) continue;
+        entries.add((entity, (await entity.stat()).modified));
+      }
+      if (entries.length <= _maxEntries) return;
+      entries.sort((a, b) => b.$2.compareTo(a.$2));
+      for (final (file, _) in entries.skip(_maxEntries)) {
+        try {
+          await file.delete();
+        } catch (_) {
+          // 单条删除失败忽略。
+        }
+      }
+    } catch (error) {
+      debugPrint('WallpaperBlurTexture: cache prune failed: $error');
+    }
+  }
+}
 
 /// 把预模糊纹理下发给子树（由 [WallpaperBackdrop] 创建）。
 ///

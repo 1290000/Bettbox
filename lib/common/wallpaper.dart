@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
@@ -8,6 +9,7 @@ import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/models/models.dart';
 import 'package:bett_box/state.dart';
+import 'package:crypto/crypto.dart';
 import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart';
@@ -75,6 +77,12 @@ typedef WallpaperFrame = ({
   double navBar,
   double veil,
   WallpaperFloors floors,
+
+  /// 预模糊纹理缓存的「源标识」（见 [wallpaperBlurCacheKey]）。
+  ///
+  /// 只与「决定纹理像素内容」的因素有关：壁纸文件指纹、focus、stops、page 颜色。
+  /// 透明度等纯观感参数**不在**里面 —— 调透明度不会让纹理缓存失效。
+  String cacheKey,
 });
 
 typedef WallpaperRequest = ({
@@ -333,6 +341,46 @@ Rect wallpaperSourceRect(Size source, Size target, Offset focus) {
   );
 }
 
+/// 稳定的摘要（sha1 十六进制，跨进程/跨 SDK 一致）。
+///
+/// 专门用于缓存键：`String.hashCode` 不保证跨进程/跨版本稳定，不能落盘做文件名。
+String stableDigest(String value, {int length = 40}) {
+  final digest = sha1.convert(utf8.encode(value)).toString();
+  if (length >= digest.length) return digest;
+  return digest.substring(0, length);
+}
+
+/// 预模糊纹理缓存的「源标识」（[WallpaperFrame.cacheKey]）。
+///
+/// 组成：壁纸文件指纹（绝对路径 + modified + size，由 provider 侧传入
+/// [layoutWallpaper] 的 `sourceKey`）+ focus + stops 摘要 + `page` 颜色。
+///
+/// * 壁纸换图 / focus / effect（fade、title、head、blend 等 → stops）/ 主题取色
+///   变化 → key 变化（纹理像素真的会变）；
+/// * **仅透明度变化不变 key**：stops 只记录 at/alpha 比例，与 `opacity` 无关，
+///   所以拖透明度滑块不会让纹理缓存失效。
+String wallpaperBlurCacheKey({
+  required String source,
+  required Offset focus,
+  required List<WallpaperStop> stops,
+  required Color page,
+}) {
+  final buffer = StringBuffer();
+  for (final stop in stops) {
+    buffer
+      ..write(stop.at.toStringAsFixed(4))
+      ..write(':')
+      ..write(stop.alpha.toStringAsFixed(4))
+      ..write(';');
+  }
+  return [
+    source,
+    'focus=${focus.dx.toStringAsFixed(4)},${focus.dy.toStringAsFixed(4)}',
+    'stops=${stops.isEmpty ? '-' : stableDigest(buffer.toString(), length: 16)}',
+    'page=${page.toARGB32().toRadixString(16)}',
+  ].join('|');
+}
+
 void paintWallpaper(Canvas canvas, Rect rect, WallpaperFrame frame) {
   if (rect.isEmpty) return;
   final image = frame.image;
@@ -530,8 +578,12 @@ Future<WallpaperPicture> prepareWallpaper(WallpaperSpec spec) async {
 
 WallpaperFrame layoutWallpaper(
   WallpaperPicture picture,
-  WallpaperRequest request,
-) {
+  WallpaperRequest request, {
+
+  /// 壁纸文件指纹（绝对路径 + modified + size），由 provider 侧计算后传入；
+  /// 只有它才让「换图/改图」真正失效纹理缓存。
+  String sourceKey = '',
+}) {
   final (:props, :scheme, :size, ratio: _, :head, :blend) = request;
   final (:image, :isCropped, :sourceSize, :sample) = picture;
   final brightness = scheme.brightness;
@@ -662,9 +714,10 @@ WallpaperFrame layoutWallpaper(
       sidebarAid > 0 &&
       sample.pixels.isNotEmpty &&
       props.sidebarLook == WallpaperSidebar.fade;
+  final frameFocus = isCropped ? _center : props.focus;
   return (
     image: image,
-    focus: isCropped ? _center : props.focus,
+    focus: frameFocus,
     page: page,
     stops: stops,
     title: title,
@@ -680,6 +733,12 @@ WallpaperFrame layoutWallpaper(
     navBar: math.max(props.navBar ?? opacity, opacityLimit),
     veil: math.max(props.veil ?? autoVeil, veilLimit),
     floors: (title: titleLimit, opacity: opacityLimit, veil: veilLimit),
+    cacheKey: wallpaperBlurCacheKey(
+      source: sourceKey.isEmpty ? (props.file ?? '') : sourceKey,
+      focus: frameFocus,
+      stops: stops,
+      page: page,
+    ),
   );
 }
 

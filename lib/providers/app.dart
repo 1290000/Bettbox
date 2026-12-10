@@ -719,6 +719,9 @@ class Wallpaper extends _$Wallpaper {
   WallpaperSpec? _spec;
   WallpaperPicture? _picture;
 
+  /// 当前壁纸文件的指纹（路径 + modified + size），供预模糊纹理缓存做源标识。
+  String _sourceKey = '';
+
   @override
   WallpaperFrame? build() {
     ref.onDispose(() => _picture?.image.dispose());
@@ -770,10 +773,28 @@ class Wallpaper extends _$Wallpaper {
       scale: reduced ? _reducedScale : 1,
     );
     final isChanged = spec != _spec;
-    if (isChanged) _replace(spec, await _prepare(spec));
+    if (isChanged) {
+      _replace(spec, await _prepare(spec));
+      // 壁纸文件指纹（绝对路径 + modified + size）：预模糊纹理磁盘缓存的源标识，
+      // 换图或重新保存同一路径的文件都会让它变化。
+      _sourceKey = await _sourceKeyOf(spec.path);
+    }
     final picture = _picture;
-    state = picture == null ? null : layoutWallpaper(picture, request);
+    state = picture == null
+        ? null
+        : layoutWallpaper(picture, request, sourceKey: _sourceKey);
     if (reduced && isChanged) SchedulerBinding.instance.scheduleForcedFrame();
+  }
+
+  /// 壁纸文件指纹：`绝对路径|modifiedMs|size`。读不到 stat 时退化为路径。
+  Future<String> _sourceKeyOf(String path) async {
+    try {
+      final stat = await File(path).stat();
+      return '$path|${stat.modified.millisecondsSinceEpoch}|${stat.size}';
+    } catch (error) {
+      commonPrint.warn('Wallpaper source key failed: $error');
+      return path;
+    }
   }
 
   void _replace(WallpaperSpec? spec, WallpaperPicture? picture) {
