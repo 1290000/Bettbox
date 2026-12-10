@@ -464,6 +464,12 @@ class _CardBlurViewportState extends State<CardBlurViewport> {
   ui.ImageFilter? _blurFilter;
   double? _blurFilterSigma;
 
+  /// 上次布局后的模糊矩形与可用高度：滚动时用来判断矩形是否真的变了，
+  /// 中段滚动（top=0 / height=available 恒定）可零 rebuild。
+  double? _lastTop;
+  double? _lastHeight;
+  double? _availableHeight;
+
   /// 是否需要按内容高度收敛（否则保持铺满视口）。
   bool get _needsConverge =>
       widget.controller != null || widget.contentExtent != null;
@@ -496,29 +502,29 @@ class _CardBlurViewportState extends State<CardBlurViewport> {
     super.dispose();
   }
 
-  /// 滚动或度量变化：仅在「模糊矩形 top/height 会变化」的区间重建，避免中段
-  /// 滚动每帧浅重建/重测（长列表低端机可省不少开销）。
+  /// 滚动 / 度量变化：**只有模糊矩形 top/height 实际变化时才 setState**。
   ///
-  /// 模糊矩形只在这三种情况随 offset 变化：
-  /// 1) 靠近列表顶部：`offset < insets.top`，矩形上沿还在平移；
-  /// 2) 靠近列表底部：剩余可滚动 < `insets.bottom`，矩形下沿开始收；
-  /// 3) 内容不满屏（无滚动）：矩形恒等于内容高度。
-  /// 其它（长列表中段）`top=0 / height=available` 恒定，直接返回。
+  /// 中段滚动时 `top=0 / height=available` 恒定 → 直接 return，零 rebuild；
+  /// 也不在这里测量内容高度（内容测量交给 [ScrollMetricsNotification] 与
+  /// build 后首次补测），避免每个 scroll offset 都遍历 sliver。
   void _handleScrollOrMetrics() {
     if (!mounted || !_needsConverge) return;
     final controller = widget.controller;
     if (controller == null || !controller.hasClients) return;
-    final insets = (widget.padding ?? EdgeInsets.zero).resolve(
-      Directionality.of(context),
+    final available = _availableHeight;
+    if (available == null) return; // 首次布局尚未完成，等 build/度量回调
+    final rect = _resolveRect(
+      available: available,
+      contentHeight: widget.contentExtent ?? _measuredExtent,
     );
-    final position = controller.position;
-    final atTop = position.pixels < insets.top + _geometryEpsilon;
-    final atBottom =
-        position.maxScrollExtent - position.pixels <
-        insets.bottom + _geometryEpsilon;
-    final noScroll = position.maxScrollExtent <= _geometryEpsilon;
-    if (!atTop && !atBottom && !noScroll) return;
-    if (widget.contentExtent == null) _scheduleMeasure();
+    final lastTop = _lastTop;
+    final lastHeight = _lastHeight;
+    if (lastTop != null &&
+        lastHeight != null &&
+        (rect.$1 - lastTop).abs() < _geometryEpsilon &&
+        (rect.$2 - lastHeight).abs() < _geometryEpsilon) {
+      return;
+    }
     setState(() {});
   }
 
@@ -567,6 +573,31 @@ class _CardBlurViewportState extends State<CardBlurViewport> {
     return total;
   }
 
+  EdgeInsets get _insets =>
+      (widget.padding ?? EdgeInsets.zero).resolve(Directionality.of(context));
+
+  /// 计算模糊矩形（相对视口的 top/height）。
+  ///
+  /// 对齐到「卡片行区域」：内容上下各有 SliverPadding，且随滚动偏移
+  /// （pixels）平移，超出部分 clamp 掉；内容高度未知（首帧）时先铺满可用高度。
+  (double top, double height) _resolveRect({
+    required double available,
+    required double? contentHeight,
+  }) {
+    if (contentHeight == null) {
+      return (0.0, available.isFinite ? available : 0.0);
+    }
+    final insets = _insets;
+    final contentTop = insets.top - _scrollOffset;
+    final contentBottom =
+        contentTop + math.max(0.0, contentHeight - insets.vertical);
+    final limit = available.isFinite ? available : double.infinity;
+    double clampAxis(double value) =>
+        limit.isFinite ? value.clamp(0.0, limit) : math.max(0.0, value);
+    final top = clampAxis(contentTop);
+    return (top, math.max(0.0, clampAxis(contentBottom) - top));
+  }
+
   ui.ImageFilter _filterFor(double sigma) {
     final cached = _blurFilter;
     if (cached != null && _blurFilterSigma == sigma) return cached;
@@ -595,36 +626,26 @@ class _CardBlurViewportState extends State<CardBlurViewport> {
         child: widget.child,
       );
     }
-    // 每次 build 后补测一次（覆盖条目增减等未触发滚动度量的场景）。
-    _scheduleMeasure();
+    // 内容高度可变（未显式提供 contentExtent）时，build 后补测一次；
+    // 其余情况靠 ScrollMetricsNotification / 首帧补测，避免每帧测量。
+    if (widget.contentExtent == null) _scheduleMeasure();
     return LayoutBuilder(
       builder: (context, constraints) {
         final available = constraints.maxHeight;
         final contentHeight = widget.contentExtent ?? _measuredExtent;
-        double top;
-        double height;
-        if (contentHeight == null) {
-          // 首帧：内容高度未知时先铺满可用高度（绝不「先清晰再模糊」），
-          // 测到内容高度后再收敛到卡片行区域。
-          top = 0.0;
-          height = available.isFinite ? available : 0.0;
-        } else {
-          // 模糊矩形对齐到「卡片行区域」：内容上下各有 SliverPadding，
-          // 且随滚动偏移（pixels）平移，超出卡片区域的部分被裁掉。
-          final contentTop = insets.top - _scrollOffset;
-          final contentBottom =
-              contentTop + math.max(0.0, contentHeight - insets.vertical);
-          final limit = available.isFinite ? available : double.infinity;
-          double clampAxis(double value) =>
-              limit.isFinite ? value.clamp(0.0, limit) : math.max(0.0, value);
-          top = clampAxis(contentTop);
-          height = math.max(0.0, clampAxis(contentBottom) - top);
-        }
+        final rect = _resolveRect(
+          available: available,
+          contentHeight: contentHeight,
+        );
+        // 记录本次矩形与可用高度，供滚动监听做「是否变化」比较（中段零 rebuild）。
+        _availableHeight = available;
+        _lastTop = rect.$1;
+        _lastHeight = rect.$2;
         return _buildStack(
           sigma: sigma,
           insets: insets,
-          top: top,
-          height: height,
+          top: rect.$1,
+          height: rect.$2,
           child: NotificationListener<ScrollMetricsNotification>(
             onNotification: (_) {
               _scheduleMeasure();
