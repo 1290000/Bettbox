@@ -54,47 +54,78 @@ class ActionGroup extends ConsumerWidget {
         ? actionGroupHeight
         : actionGroupHeight + 4;
     final sigma = WallpaperScope.barBlurSigmaOf(context);
-    return _ActionGroupLayout(
+    final textDirection = Directionality.of(context);
+    final isCapsule = style == ActionStyle.capsule;
+    final slots = <Widget>[];
+    for (var index = 0; index < children.length; index++) {
+      final isFirst = index == 0;
+      final isLast = index == children.length - 1;
+      final slot = _buildSlot(
+        children[index],
+        _shapeFor(isFirst: isFirst, isLast: isLast),
+        extent,
+        baseStyle,
+      );
+      // capsule 由整条连续胶囊统一裁剪（见下），不逐按钮裁；circle/group 逐按钮裁。
+      if (sigma <= 0 || isCapsule) {
+        slots.add(slot);
+      } else {
+        slots.add(
+          _wrapSlot(
+            slot,
+            isFirst: isFirst,
+            isLast: isLast,
+            sigma: sigma,
+            textDirection: textDirection,
+          ),
+        );
+      }
+    }
+    final layout = _ActionGroupLayout(
       style: style,
       color: color,
       side: side,
-      textDirection: Directionality.of(context),
-      children: [
-        for (final (index, child) in children.indexed)
-          _wrapSlot(
-            _buildSlot(
-              child,
-              _shapeFor(
-                isFirst: index == 0,
-                isLast: index == children.length - 1,
-              ),
-              extent,
-              baseStyle,
-            ),
-            isFirst: index == 0,
-            isLast: index == children.length - 1,
-            sigma: sigma,
-          ),
-      ],
+      textDirection: textDirection,
+      children: slots,
+    );
+    if (sigma <= 0 || !isCapsule) return layout;
+    // capsule：父层画的是整条连续半透胶囊，故对整体一次性 clip + grouped，
+    // 连续模糊、相邻按钮之间无未模糊竖缝。
+    return ClipRSuperellipse(
+      borderRadius: BorderRadius.circular(actionGroupHeight / 2),
+      child: BackdropFilter.grouped(
+        filter: ui.ImageFilter.blur(
+          sigmaX: sigma,
+          sigmaY: sigma,
+          tileMode: ui.TileMode.mirror,
+        ),
+        child: layout,
+      ),
     );
   }
 
-  // 逐按钮按「自身圆角」clip + grouped，避免整组统一 clip 在按钮之间/边缘露出模糊光圈。
+  // circle/group 逐按钮按「自身圆角」clip + grouped。group 用与 `_shapeFor` 一致的
+  // 方向性半径（首：起20/止10；中：10/10；尾：起10/止20），避免首/尾内侧角多裁出未模糊 clear 弧。
   Widget _wrapSlot(
     Widget slot, {
     required bool isFirst,
     required bool isLast,
     required double sigma,
+    required TextDirection textDirection,
   }) {
     if (sigma <= 0) return slot;
-    final radius = switch (style) {
-      ActionStyle.circle => actionGroupHeight / 2,
-      ActionStyle.group => (isFirst || isLast) ? actionGroupHeight / 2 : 10.0,
-      ActionStyle.capsule => actionGroupHeight / 2,
-      _ => actionGroupHeight / 2,
-    };
+    final BorderRadius borderRadius;
+    switch (style) {
+      case ActionStyle.group:
+        borderRadius = BorderRadiusDirectional.horizontal(
+          start: isFirst ? _outerRadius : _innerRadius,
+          end: isLast ? _outerRadius : _innerRadius,
+        ).resolve(textDirection);
+      case _:
+        borderRadius = BorderRadius.circular(actionGroupHeight / 2);
+    }
     return ClipRSuperellipse(
-      borderRadius: BorderRadius.circular(radius),
+      borderRadius: borderRadius,
       child: BackdropFilter.grouped(
         filter: ui.ImageFilter.blur(
           sigmaX: sigma,
