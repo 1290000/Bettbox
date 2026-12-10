@@ -351,8 +351,15 @@ class _TransformStretchIndicatorState extends State<_TransformStretchIndicator>
         clipBehavior: clipBehavior,
         child: Transform(
           alignment: alignment,
+          // Pure geometry transform only — never set `filterQuality`. A non-null
+          // filter quality makes RenderTransform push an ImageFilterLayer (an
+          // offscreen temporary buffer), which isolates descendant
+          // BackdropFilter.grouped layers so the live card blur disappears while
+          // stretching. With `filterQuality == null` the scale is a plain
+          // compositing TransformLayer (device-space transform, not a save
+          // layer), which preserves backdrop sampling and still re-samples the
+          // fixed wallpaper at the transformed geometry.
           transform: Matrix4.diagonal3Values(1.0, 1.0 + overscroll.abs(), 1.0),
-          filterQuality: _stretch == 0.0 ? null : FilterQuality.medium,
           child: widget.child,
         ),
       ),
