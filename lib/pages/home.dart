@@ -24,6 +24,15 @@ class _HomePageState extends ConsumerState<HomePage> {
   final Map<int, FocusNode> _navFocusNodes = {};
   int _currentNavIndex = 0;
 
+  /// 手机端底部导航栏专用的稳定 BackdropKey。
+  ///
+  /// 底栏的 `BackdropFilter.grouped` 以「最近 BackdropGroup 的 backdropKey」共享同一次
+  /// backdrop 捕获。此前底栏与 body 卡片共用 `WallpaperBackdrop` 的那个 key：切页时
+  /// body 卡片 filter 整批增删/重建会让这一次共享捕获在当帧失效，底栏就闪一帧
+  /// 「白底/清晰」（与 AppBar 同一根因）。给底栏一个 **State 生命周期内恒定** 的
+  /// 独立 key 后，底栏的捕获只由它自己决定，不再受页面切换影响。
+  final BackdropKey _navBarBackdropKey = BackdropKey();
+
   /// 手机端 tab 页的有界 LRU 缓存（最近访问的页面，容量见 [_recentPagesCapacity]）。
   ///
   /// 之前 `keep:false` 让离屏页立即销毁，切回去要整套 rebuild+layout 重页 → 卡顿。
@@ -202,10 +211,16 @@ class _HomePageState extends ConsumerState<HomePage> {
                     left: 0,
                     right: 0,
                     bottom: 0,
-                    child: RepaintBoundary(
-                      child: WallpaperGate(
-                        isEnabled: isTabShown,
-                        child: navBar,
+                    // 底栏用**独立且稳定**的 BackdropGroup（key = _navBarBackdropKey）：
+                    // 切页时 body 卡片 filter 的增删不再打断底栏的 backdrop 捕获，
+                    // 底栏上沿不再闪「白底/清晰」，模糊保持稳定。
+                    child: BackdropGroup(
+                      backdropKey: _navBarBackdropKey,
+                      child: RepaintBoundary(
+                        child: WallpaperGate(
+                          isEnabled: isTabShown,
+                          child: navBar,
+                        ),
                       ),
                     ),
                   ),
