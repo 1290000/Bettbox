@@ -395,6 +395,10 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
           ? context.colorScheme.surfaceContainerLowest
           : context.colorScheme.surfaceContainerHigh,
       border: false,
+      // 行卡自身不做背景模糊：整页模糊由外层 CardBlurViewport 一个 filter
+      // 统一完成。逐行 filter 会让滚动时每行各自采样 backdrop，出现「模糊
+      // 偏移/清晰带」，且 49 行就是 49 个昂贵的捕获+模糊 pass。
+      enableBlur: false,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       child: Row(
         children: [
@@ -585,8 +589,9 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
       ),
     );
 
-    // 背景模糊放在 RepaintBoundary 内层：grouped 的 backdrop 由合成器跨
-    // 重绘边界取真实壁纸，无需清滚动缓存，也不会打断列表项的独立重绘。
+    // 行卡内已无 BackdropFilter，RepaintBoundary 只用于隔离单行重绘（状态/延迟
+    // 变化时不必重绘整个列表），并作为滚动列表的稳定 ValueKey。
+    // 背景模糊由列表外层的 CardBlurViewport 提供，与该边界无关。
     return RepaintBoundary(
       key: ValueKey(platform),
       child: Padding(
@@ -784,39 +789,48 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
       platforms,
       state,
     );
-    return CustomScrollView(
-      key: PageStorageKey(category),
-      slivers: [
-        ..._buildStatusSectionSlivers(
-          title: category == MediaCategory.streaming
-              ? appLocalizations.mediaUnlocked
-              : appLocalizations.unlocked,
-          icon: Icons.check_circle_outline_rounded,
-          color: mediaUnlockGreen,
-          platforms: unlockedList,
-          state: state,
-          showExtraDetails: showExtraDetails,
-        ),
-        ..._buildStatusSectionSlivers(
-          title: appLocalizations.notUnlocked,
-          icon: Icons.cancel_outlined,
-          color: context.colorScheme.error,
-          platforms: blockedList,
-          state: state,
-          showExtraDetails: showExtraDetails,
-        ),
-        ..._buildStatusSectionSlivers(
-          title: appLocalizations.other,
-          icon: Icons.help_outline_rounded,
-          color: mediaUnlockOrange,
-          platforms: otherList,
-          state: state,
-          showExtraDetails: showExtraDetails,
-        ),
-        SliverToBoxAdapter(
-          child: SizedBox(height: globalState.isAndroidTV ? 48.0 : 24.0),
-        ),
-      ],
+    // 整个分类列表只用一个背景模糊层（filter 数与行数无关）：
+    // 行卡自身不再挂 BackdropFilter（见 _buildPlatformRow 的 enableBlur:false），
+    // 避免逐行 filter 在滚动时 backdrop 采样滞后造成的「模糊偏移/清晰带」。
+    // 行卡左右各缩进 16（卡片列在 x=16..w-16），故模糊区域同步内缩 16。
+    // 汇总卡在滚动区之外（Column 里 TabBarView 之上），不受此处影响。
+    return CardBlurViewport(
+      radius: 20,
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: CustomScrollView(
+        key: PageStorageKey(category),
+        slivers: [
+          ..._buildStatusSectionSlivers(
+            title: category == MediaCategory.streaming
+                ? appLocalizations.mediaUnlocked
+                : appLocalizations.unlocked,
+            icon: Icons.check_circle_outline_rounded,
+            color: mediaUnlockGreen,
+            platforms: unlockedList,
+            state: state,
+            showExtraDetails: showExtraDetails,
+          ),
+          ..._buildStatusSectionSlivers(
+            title: appLocalizations.notUnlocked,
+            icon: Icons.cancel_outlined,
+            color: context.colorScheme.error,
+            platforms: blockedList,
+            state: state,
+            showExtraDetails: showExtraDetails,
+          ),
+          ..._buildStatusSectionSlivers(
+            title: appLocalizations.other,
+            icon: Icons.help_outline_rounded,
+            color: mediaUnlockOrange,
+            platforms: otherList,
+            state: state,
+            showExtraDetails: showExtraDetails,
+          ),
+          SliverToBoxAdapter(
+            child: SizedBox(height: globalState.isAndroidTV ? 48.0 : 24.0),
+          ),
+        ],
+      ),
     );
   }
 }
