@@ -460,8 +460,12 @@ class _HomePageViewState extends ConsumerState<_HomePageView> {
   late PageController _pageController;
   late final ProviderSubscription<PageLabel> _pageLabelSubscription;
 
-  /// 手机端是否使用 `IndexedStack` 常驻挂载全部 tab 页（见 [build]）。
-  bool get _useIndexedStack => ref.read(isMobileViewProvider);
+  /// 是否使用 `IndexedStack` 常驻挂载全部 tab 页（见 [build]）。
+  ///
+  /// 仅手机端生效；桌面端与 Android TV 继续走原 `PageView` 分支（TV 的焦点/
+  /// 内存/首帧行为保持不变，遥控器导航与返回栈逻辑不受影响）。
+  bool get _useIndexedStack =>
+      ref.read(isMobileViewProvider) && !globalState.isAndroidTV;
 
   @override
   void initState() {
@@ -516,7 +520,7 @@ class _HomePageViewState extends ConsumerState<_HomePageView> {
       // PageController 过渡动画，因此这里只做埋点与焦点收尾。
       return;
     }
-    // 桌面端：PageView 不能靠状态驱动滚动，仍需把控制器挪到目标页。
+    // 桌面端 / Android TV：PageView 不能靠状态驱动滚动，仍需把控制器挪到目标页。
     if (!_pageController.hasClients) return;
     _pageController.jumpToPage(index);
   }
@@ -552,7 +556,7 @@ class _HomePageViewState extends ConsumerState<_HomePageView> {
         ],
       );
     }
-    // 桌面端保持原有 PageView 行为。
+    // 桌面端 / Android TV 保持原有 PageView 行为。
     if (!_pageController.hasClients && _pageController.initialPage != index) {
       _pageController.dispose();
       _pageController = PageController(initialPage: index, keepPage: false);
