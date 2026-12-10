@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:bett_box/common/common.dart';
@@ -5,6 +6,7 @@ import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/widgets/fade_box.dart';
 import 'package:bett_box/widgets/wallpaper.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/rendering.dart';
 
 import 'text.dart';
 
@@ -413,12 +415,17 @@ class CardSurface extends StatelessWidget {
 ///   0%/无壁纸时直接返回原始子树，布局与改动前完全一致。
 /// * 模糊层只裁剪自身（[radius] 圆角），**不裁剪内容**：滚动时半透卡片
 ///   不会被圆角切角。
-class CardBlurViewport extends StatelessWidget {
+/// * 传入 [controller] 或 [contentExtent] 时，模糊层会**按内容实际高度收敛**：
+///   短列表（内容不满屏）时模糊只覆盖卡片内容，末条以下留白保持清晰；长列表
+///   （内容超出视口）时仍铺满整个视口。未提供时保持铺满视口的旧行为。
+class CardBlurViewport extends StatefulWidget {
   const CardBlurViewport({
     super.key,
     required this.child,
     this.radius = 20,
     this.padding,
+    this.controller,
+    this.contentExtent,
   });
 
   /// 列表/滚动内容。
@@ -430,33 +437,159 @@ class CardBlurViewport extends StatelessWidget {
   /// 模糊区域相对内容区的外扩/收缩（只影响模糊层，不影响布局）。
   final EdgeInsetsGeometry? padding;
 
+  /// 关联列表的滚动控制器；提供后按内容实际高度收敛模糊层。
+  final ScrollController? controller;
+
+  /// 显式指定的内容高度（已含内边距）。提供时优先于内部测量。
+  final double? contentExtent;
+
+  @override
+  State<CardBlurViewport> createState() => _CardBlurViewportState();
+}
+
+class _CardBlurViewportState extends State<CardBlurViewport> {
+  final GlobalKey _contentKey = GlobalKey();
+  double? _measuredExtent;
+  bool _measureScheduled = false;
+
+  /// 是否需要按内容高度收敛（否则保持铺满视口）。
+  bool get _needsConverge =>
+      widget.controller != null || widget.contentExtent != null;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller?.addListener(_handleMetricsChanged);
+  }
+
+  @override
+  void didUpdateWidget(CardBlurViewport oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller?.removeListener(_handleMetricsChanged);
+      widget.controller?.addListener(_handleMetricsChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller?.removeListener(_handleMetricsChanged);
+    super.dispose();
+  }
+
+  void _handleMetricsChanged() => _scheduleMeasure();
+
+  /// 在布局后重测内容高度（避免在 build/layout 期间读渲染树）。
+  void _scheduleMeasure() {
+    if (!_needsConverge || !mounted || _measureScheduled) return;
+    _measureScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _measureScheduled = false;
+      if (!mounted) return;
+      final extent = _measureContentExtent();
+      // 仅在高度实际变化时 setState，避免「build → 测量 → setState」自激循环。
+      if (extent != null && extent != _measuredExtent) {
+        setState(() => _measuredExtent = extent);
+      }
+    });
+  }
+
+  /// 从渲染树读取滚动内容总高度。
+  ///
+  /// `ScrollPosition.maxScrollExtent` 在「内容比视口短」时会被 clamp 到 0，
+  /// 无法反映真实内容高度；因此遍历子级 [RenderViewport] 的 sliver 几何，
+  /// 累加 `scrollExtent`（含 `SliverPadding` 的内边距）得到真实内容高度。
+  double? _measureContentExtent() {
+    final renderObject = _contentKey.currentContext?.findRenderObject();
+    if (renderObject == null) return null;
+    RenderViewport? viewport;
+    void visit(RenderObject object) {
+      if (viewport != null) return;
+      if (object is RenderViewport) {
+        viewport = object;
+        return;
+      }
+      object.visitChildren(visit);
+    }
+
+    visit(renderObject);
+    final target = viewport;
+    if (target == null) return null;
+    var total = 0.0;
+    RenderSliver? sliver = target.firstChild;
+    while (sliver != null) {
+      total += sliver.geometry?.scrollExtent ?? 0;
+      sliver = target.childAfter(sliver);
+    }
+    return total;
+  }
+
   @override
   Widget build(BuildContext context) {
     final sigma = WallpaperScope.cardBlurSigmaOf(context);
-    if (sigma <= 0) return child;
+    if (sigma <= 0) return widget.child;
+    if (!_needsConverge) {
+      return _buildStack(sigma, null, child: widget.child);
+    }
+    // 每次 build 后补测一次（覆盖条目增减等未触发滚动度量的场景）。
+    _scheduleMeasure();
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final available = constraints.maxHeight;
+        final contentHeight = widget.contentExtent ?? _measuredExtent;
+        // 首次测量未就绪（contentHeight == null）时先不画模糊层，
+        // 避免「先整屏模糊再缩到内容高度」的一帧闪。
+        var blurHeight = 0.0;
+        if (contentHeight != null) {
+          blurHeight = math.max(0.0, contentHeight);
+          if (available.isFinite) blurHeight = math.min(blurHeight, available);
+        }
+        return _buildStack(
+          sigma,
+          blurHeight,
+          child: NotificationListener<ScrollMetricsNotification>(
+            onNotification: (_) {
+              _scheduleMeasure();
+              return false;
+            },
+            child: widget.child,
+          ),
+        );
+      },
+    );
+  }
+
+  /// [height] 为 null 时模糊层铺满整个视口；否则顶部对齐、只覆盖 [height]。
+  Widget _buildStack(double sigma, double? height, {required Widget child}) {
+    final blurLayer = Padding(
+      padding: widget.padding ?? EdgeInsets.zero,
+      child: ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(widget.radius),
+        child: BackdropFilter.grouped(
+          filter: ui.ImageFilter.blur(
+            sigmaX: sigma,
+            sigmaY: sigma,
+            tileMode: ui.TileMode.mirror,
+          ),
+          // 模糊层自身不需要内容，铺满被裁剪区域即可。
+          child: const SizedBox.expand(),
+        ),
+      ),
+    );
     return Stack(
       fit: StackFit.passthrough,
       children: [
-        Positioned.fill(
-          child: IgnorePointer(
-            child: Padding(
-              padding: padding ?? EdgeInsets.zero,
-              child: ClipRSuperellipse(
-                borderRadius: BorderRadius.circular(radius),
-                child: BackdropFilter.grouped(
-                  filter: ui.ImageFilter.blur(
-                    sigmaX: sigma,
-                    sigmaY: sigma,
-                    tileMode: ui.TileMode.mirror,
-                  ),
-                  // 模糊层自身不需要内容，铺满被裁剪区域即可。
-                  child: const SizedBox.expand(),
-                ),
-              ),
-            ),
+        if (height == null)
+          Positioned.fill(child: IgnorePointer(child: blurLayer))
+        else if (height > 0)
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: height,
+            child: IgnorePointer(child: blurLayer),
           ),
-        ),
-        child,
+        KeyedSubtree(key: _contentKey, child: child),
       ],
     );
   }
