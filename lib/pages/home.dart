@@ -459,13 +459,30 @@ class _HomePageView extends ConsumerStatefulWidget {
 class _HomePageViewState extends ConsumerState<_HomePageView> {
   late PageController _pageController;
   late final ProviderSubscription<PageLabel> _pageLabelSubscription;
+  List<int>? _order;
+  int _slide = 0;
 
-  /// 是否使用 `IndexedStack` 常驻挂载全部 tab 页（见 [build]）。
+  /// 卡片模糊是否实际生效（等价于页内 `WallpaperScope.cardBlurSigmaOf(context) > 0`）。
   ///
-  /// 仅手机端生效；桌面端与 Android TV 继续走原 `PageView` 分支（TV 的焦点/
-  /// 内存/首帧行为保持不变，遥控器导航与返回栈逻辑不受影响）。
-  bool get _useIndexedStack =>
-      ref.read(isMobileViewProvider) && !globalState.isAndroidTV;
+  /// 每个 tab 页的 `WallpaperScope` 在 `WallpaperPanel` 内部（即本组件之下），
+  /// 因此这里用同一套条件自行推导：存在壁纸（opacity 非 null 且非全不透明）且
+  /// 卡片模糊强度 > 0。
+  ///
+  /// 为 true 时页面**不套** `SlideSnapshot`：滑动快照会把尚未就绪的
+  /// `BackdropFilter.grouped` 结果缓存成一张静态图（快照场景里没有可捕获的
+  /// 背景），于是整段动画期间都是「先清晰/空白、动画结束才变模糊」，缩短动画
+  /// 时长只能把闪的时间缩短而已。直接渲染页面内容即可保证首帧就模糊。
+  bool get _isCardBlurActive {
+    if (!isWallpaperSupported) return false;
+    final opacity = ref.watch(
+      wallpaperProvider.select((state) => state?.opacity),
+    );
+    if (opacity == null || opacity == 1) return false;
+    return ref.watch(
+          themeSettingProvider.select((state) => state.wallpaper.cardBlurValue),
+        ) >
+        0;
+  }
 
   @override
   void initState() {
@@ -496,7 +513,8 @@ class _HomePageViewState extends ConsumerState<_HomePageView> {
       [for (final item in oldWidget.navigationItems) item.label],
       [for (final item in widget.navigationItems) item.label],
     )) {
-      _toPage(ref.read(currentPageLabelProvider));
+      _order = null;
+      _toPage(ref.read(currentPageLabelProvider), false);
     }
   }
 
@@ -507,22 +525,52 @@ class _HomePageViewState extends ConsumerState<_HomePageView> {
     return widget.navigationItems.indexWhere((item) => item.label == label);
   }
 
-  Future<void> _toPage(PageLabel pageLabel) async {
+  Future<void> _toPage(PageLabel pageLabel, [bool animate = true]) async {
     FrameProbe.mark('tab:${pageLabel.name}');
     final index = _indexOf(pageLabel);
     if (index == -1) return;
     if (!globalState.isAndroidTV) {
       FocusManager.instance.primaryFocus?.unfocus();
     }
-    if (_useIndexedStack) {
-      // 手机端走 IndexedStack：页面索引完全由 currentPageLabelProvider 驱动，
-      // 切页是「瞬时切 index」（[build] 里 watch 到即重建），不需要也没有
-      // PageController 过渡动画，因此这里只做埋点与焦点收尾。
+    if (!_pageController.hasClients) return;
+    final slide = ++_slide;
+    final page = _pageController.page?.round() ?? index;
+    final current = _order?[page] ?? page;
+    if (_order != null) {
+      setState(() => _order = null);
+      _pageController.jumpToPage(current);
+    }
+    if (!animate ||
+        !ref.read(isMobileViewProvider) ||
+        !ref.read(appSettingProvider).enableNavBarHapticFeedback ||
+        context.reduceMotion) {
+      _pageController.jumpToPage(index);
       return;
     }
-    // 桌面端 / Android TV：PageView 不能靠状态驱动滚动，仍需把控制器挪到目标页。
-    if (!_pageController.hasClients) return;
-    _pageController.jumpToPage(index);
+    if ((index - current).abs() > 1) {
+      // 长距离跳页：先把「当前页」换到相邻位置，jump 过去并等一帧。
+      // 配合 PageView 的 allowImplicitScrolling（cacheExtent = 1 屏），目标页
+      // 会落在缓存区里完成 build+layout（缓存区内的子页不参与绘制），再动画
+      // 过去时目标页已是「热」的 → 首帧就有正确的模糊，不会再闪。
+      final adjacent = index > current ? index - 1 : index + 1;
+      setState(() {
+        _order = List.generate(widget.navigationItems.length, (item) => item)
+          ..[adjacent] = current
+          ..[current] = adjacent;
+      });
+      _pageController.jumpToPage(adjacent);
+      // 等待这一帧的 build+layout 完成（Offstage 级预热：不绘制）。
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || slide != _slide) return;
+    }
+    await _pageController.animateToPage(
+      index,
+      duration: kTabScrollDuration,
+      curve: Curves.easeOut,
+    );
+    if (mounted && slide == _slide && _order != null) {
+      setState(() => _order = null);
+    }
   }
 
   @override
@@ -534,41 +582,35 @@ class _HomePageViewState extends ConsumerState<_HomePageView> {
 
   @override
   Widget build(BuildContext context) {
-    final pageIndex = _indexOf(ref.watch(currentPageLabelProvider));
-    final index = pageIndex < 0 ? 0 : pageIndex;
-    if (_useIndexedStack) {
-      // 手机端：一次性构建全部 tab 页并常驻挂载（IndexedStack 只绘制当前页）。
-      //
-      // 之前用 PageView.builder 懒加载，切到某个 tab 时才 build/layout/paint 该页：
-      // 页内 CommonCard 的 BackdropFilter.grouped 图层在「切页那一帧」才第一次
-      // 进入场景，此时该页的模糊层/几何/背景捕获都还是首帧状态 → 先清晰（或空白）
-      // 一帧才出现模糊。改为 IndexedStack 后所有页面在启动时就完成 build+layout
-      // 并保持挂载，任何页面被切到的那一帧都不是它的「首帧」，模糊首帧即生效。
-      //
-      // 非活动页由 IndexedStack 自身跳过绘制/命中/语义；这里保留每页的
-      // PageActivityScope / TickerMode / ExcludeFocus / KeepScope 语义不变。
-      return IndexedStack(
-        index: index,
-        sizing: StackFit.expand,
-        children: [
-          for (var i = 0; i < widget.navigationItems.length; i++)
-            widget.pageBuilder(context, i),
-        ],
-      );
-    }
-    // 桌面端 / Android TV 保持原有 PageView 行为。
+    final index = _pageIndex < 0 ? 0 : _pageIndex;
     if (!_pageController.hasClients && _pageController.initialPage != index) {
+      _order = null;
       _pageController.dispose();
       _pageController = PageController(initialPage: index, keepPage: false);
     }
+    // 卡片模糊生效时不套 SlideSnapshot（快照层会缓存尚未就绪的 backdrop 模糊，
+    // 造成切页「先清晰后模糊」）；0% / 无壁纸时保持原行为。
+    final isCardBlurActive = _isCardBlurActive;
     return PageView.builder(
       controller: _pageController,
       physics: const NeverScrollableScrollPhysics(),
       scrollBehavior: ScrollConfiguration.of(context)
           .copyWith(scrollbars: false),
       itemCount: widget.navigationItems.length,
+      // 预构建相邻页（cacheExtent = 1 屏）：相邻 tab 提前 build+layout，
+      // BackdropFilter 层在切页前就挂好，切过去首帧即模糊（长距离跳页的
+      // 目标页也在 _toPage 里借这个缓存区预热一帧）。
+      allowImplicitScrolling: true,
+      findChildIndexCallback: (key) {
+        if (key is! ValueKey<PageLabel>) return null;
+        final index = widget.navigationItems.indexWhere(
+          (item) => item.label == key.value,
+        );
+        return index == -1 ? null : _order?.indexOf(index) ?? index;
+      },
       itemBuilder: (context, index) {
-        final page = widget.pageBuilder(context, index);
+        final page = widget.pageBuilder(context, _order?[index] ?? index);
+        if (isCardBlurActive) return page;
         return SlideSnapshot(
           key: page.key,
           controller: _pageController,
