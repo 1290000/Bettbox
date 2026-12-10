@@ -836,7 +836,7 @@ class AppSidebarContainer extends ConsumerWidget {
                   ),
                 if (barSigma > 0)
                   Positioned(
-                    top: 0,
+                    top: _headerHeight,
                     left: 0,
                     bottom: 0,
                     width: sidebarWidth,
