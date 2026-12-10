@@ -1292,6 +1292,37 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
   /// 时保持每帧检查（保守），拿到 [ScrollPosition] 时由 `isScrollingNotifier` 驱动。
   bool _trackMotion = true;
 
+  /// 滚动停止后的**回弹收尾宽限窗口**截止时刻（[_motionClock] 毫秒）。
+  ///
+  /// Android overscroll 的拉伸 spring-back 是 `_TransformStretchIndicator` 自己的
+  /// AnimationController 驱动的，此时 `ScrollPosition` 已经 idle
+  /// （`isScrollingNotifier == false`），但列表项仍在被祖先 `Transform` 拉伸/回弹；
+  /// 若这时立刻停掉几何检查，RepaintBoundary 包着的列表项只会平移图层不重绘，
+  /// 纹理切片就会停在旧几何（模糊被二次拉伸/错位）。所以滚动停止后再保留一段
+  /// 宽限窗口继续每帧检查：spring-back 期间本来就有帧，检查零额外帧；窗口过后
+  /// 空闲无帧 → 只剩一次早退。
+  int _trackUntilMs = 0;
+
+  /// 宽限窗口的**硬上限**：几何每帧都在变（回弹时间很长）时窗口会自动续期，
+  /// 但绝不越过这个截止时刻，避免异常情况（例如永远抖动的祖先动画）一直检查。
+  int _graceLimitMs = 0;
+
+  /// 宽限窗口时长（覆盖 Android overscroll spring-back 的收尾，实测 <400ms）。
+  static const Duration _motionGrace = Duration(milliseconds: 600);
+
+  /// 宽限窗口硬上限（从滚动停止算起）。
+  static const Duration _motionGraceLimit = Duration(milliseconds: 2000);
+
+  /// 门控关闭后的兜底心跳：每 N 帧仍检查一次几何（可发现未识别的位移源）。
+  static const int _idleCheckInterval = 10;
+
+  int _idleFrames = 0;
+
+  /// 单调时钟：只用于宽限窗口判定，与帧时间戳/系统时间无关。
+  static final Stopwatch _motionClock = Stopwatch()..start();
+
+  static int get _nowMs => _motionClock.elapsedMilliseconds;
+
   /// 上次绘制时本组件在 **backdrop 坐标系** 里的真实几何（含祖先 Transform）。
   Rect? _paintedGeometry;
 
@@ -1340,13 +1371,24 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
       _trackMotion = true;
     } else {
       position.isScrollingNotifier.addListener(_handleScrollActivity);
-      _trackMotion = true;
+      // 绑定瞬间可能正处于 overscroll 收尾（position 已 idle 但 stretch 还在跑）：
+      // 按当前状态决定是否每帧检查，并给一个宽限窗口兜住收尾。
+      _trackMotion = position.isScrollingNotifier.value;
+      if (!_trackMotion) _openGraceWindow();
     }
     markNeedsPaint();
   }
 
-  /// 滚动/翻页/回弹开始 → 恢复每帧几何检查；结束 → 停掉每帧检查，并在帧末
-  /// （安全时机，不会踩到 build/paint 期）补一次对齐，避免停在「差一帧」上。
+  /// 开一段「回弹收尾」宽限窗口：滚动停止后继续每帧检查几何一段时间。
+  void _openGraceWindow() {
+    final now = _nowMs;
+    _trackUntilMs = now + _motionGrace.inMilliseconds;
+    _graceLimitMs = now + _motionGraceLimit.inMilliseconds;
+  }
+
+  /// 滚动/翻页/回弹开始 → 恢复每帧几何检查；结束 → **不是立刻停**，而是开一个
+  /// [_motionGrace] 宽限窗口（覆盖 Android overscroll 的 spring-back 收尾），
+  /// 同时在帧末（安全时机，避开 build/paint 期）补一次对齐。
   void _handleScrollActivity() {
     final position = _scrollPosition;
     if (position == null) return;
@@ -1355,6 +1397,7 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
       return;
     }
     _trackMotion = false;
+    _openGraceWindow();
     SchedulerBinding.instance.addPostFrameCallback((_) {
       if (attached) _checkMoved(force: true);
     });
@@ -1403,8 +1446,21 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
   }
 
   /// 仅在有帧时执行；几何（位置**或**拉伸比例）变了才要求重绘，不会自激出空帧。
+  ///
+  /// 门控：`_trackMotion`（正在滚动/翻页/回弹）或仍在回弹收尾宽限窗口内才检查；
+  /// 两者都不满足时只做一次整数比较就返回 —— 空闲页面零成本。
   void _checkMoved({bool force = false}) {
-    if (!force && !_trackMotion) return;
+    final now = _nowMs;
+    final isInGrace = now < _trackUntilMs;
+    if (!force && !_trackMotion && !isInGrace) {
+      // 兜底心跳：门控完全关闭时每 [_idleCheckInterval] 帧仍校正一次，防止
+      // 未识别的位移源（如由独立 AnimationController 驱动的祖先 Transform）
+      // 让切片永久错位 —— 最坏只错 ~10 帧，代价是原来的 1/10。
+      _idleFrames++;
+      if (_idleFrames % _idleCheckInterval != 0) return;
+    } else {
+      _idleFrames = 0;
+    }
     if (!attached || !hasSize) return;
     final backdrop = _box?.call();
     // 帧回调可能在页面切换的中途执行：backdrop 已 detach 时直接跳过。
@@ -1412,6 +1468,13 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
     final geometry = _backdropGeometry(backdrop);
     if (geometry.isEmpty || geometry == _paintedGeometry) return;
     markNeedsPaint();
+    // 宽限窗口内几何还在变（回弹时间偏长）→ 续期，但不超过硬上限。
+    if (isInGrace && now < _graceLimitMs) {
+      _trackUntilMs = math.min(
+        now + _motionGrace.inMilliseconds,
+        _graceLimitMs,
+      );
+    }
   }
 
   @override
