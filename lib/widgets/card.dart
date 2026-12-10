@@ -418,6 +418,7 @@ class CardSurface extends StatelessWidget {
 /// * 传入 [controller] 或 [contentExtent] 时，模糊层会**按内容实际高度收敛**：
 ///   短列表（内容不满屏）时模糊只覆盖卡片内容，末条以下留白保持清晰；长列表
 ///   （内容超出视口）时仍铺满整个视口。未提供时保持铺满视口的旧行为。
+///   内容高度未知的首帧会先按可用高度铺满（不会「先清晰再模糊」），测到后收敛。
 class CardBlurViewport extends StatefulWidget {
   const CardBlurViewport({
     super.key,
@@ -537,9 +538,11 @@ class _CardBlurViewportState extends State<CardBlurViewport> {
       builder: (context, constraints) {
         final available = constraints.maxHeight;
         final contentHeight = widget.contentExtent ?? _measuredExtent;
-        // 首次测量未就绪（contentHeight == null）时先不画模糊层，
-        // 避免「先整屏模糊再缩到内容高度」的一帧闪。
-        var blurHeight = 0.0;
+        // 首帧 fallback：内容高度未知时先铺满可用高度（而不是不画模糊），
+        // 这样绝不会出现「先清晰、post-frame 才出现模糊」的闪；测到内容高度后
+        // 再收敛到 min(available, contentHeight)（短列表可能多出一瞬模糊，
+        // 但不会先清晰）。
+        var blurHeight = available.isFinite ? available : 0.0;
         if (contentHeight != null) {
           blurHeight = math.max(0.0, contentHeight);
           if (available.isFinite) blurHeight = math.min(blurHeight, available);

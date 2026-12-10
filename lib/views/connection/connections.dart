@@ -537,9 +537,13 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
     );
     // 整个连接列表只用一个背景模糊层（filter 数与条目数无关）。
     // 列表项左右各缩进 16（卡片列在 x=16..w-16），故模糊区域同步内缩 16。
-    // 传入 controller → 模糊层按内容实际高度收敛：短列表时末条以下留白清晰。
+    // 连接列表行高固定（SliverFixedExtentList + TrackerInfoItem.height），
+    // 直接按 「SliverPadding(8+16) + count * itemExtent」同步算出内容高度传入，
+    // 首帧即精确收敛到内容 → 短列表无「先磨砂/再缩」也不会「先清晰」。
+    final contentExtent = 8.0 + 16.0 + count * (TrackerInfoItem.height + 1.0);
     return CardBlurViewport(
       controller: _scrollController,
+      contentExtent: contentExtent,
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: CommonScrollBar(
         controller: _scrollController,
