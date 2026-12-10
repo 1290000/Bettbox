@@ -317,7 +317,6 @@ class CardSurface extends StatelessWidget {
     this.color,
     this.border = true,
     this.enableBlur = true,
-    this.useBlurTexture = false,
   });
 
   /// 卡片内容。
@@ -338,13 +337,6 @@ class CardSurface extends StatelessWidget {
 
   /// 是否启用实时背景模糊（仅在壁纸下生效）。
   final bool enableBlur;
-
-  /// 是否改用「预模糊壁纸纹理」采样（POC，默认关闭）。
-  ///
-  /// true 时用 [WallpaperBlurPatch]（一次生成、按位置采样，零 BackdropFilter）
-  /// 替代 `ClipRSuperellipse + BackdropFilter.grouped`；纹理未就绪的前几帧会
-  /// 自动退回实时模糊，就绪后无缝切走。false 时行为与改动前完全一致。
-  final bool useBlurTexture;
 
   @override
   Widget build(BuildContext context) {
@@ -386,27 +378,18 @@ class CardSurface extends StatelessWidget {
     );
 
     if (sigma > 0) {
-      if (useBlurTexture) {
-        // POC：模糊纹理采样（圆角裁剪 + 采样都在 patch 内部完成，不再建 filter）。
-        surface = WallpaperBlurPatch(
-          radius: radius,
-          sigma: sigma,
-          child: surface,
-        );
-      } else {
-        // clip 到卡片圆角，保证模糊不会溢出到卡片之外的留白/沟槽。
-        surface = ClipRSuperellipse(
-          borderRadius: BorderRadius.circular(radius),
-          child: BackdropFilter.grouped(
-            filter: ui.ImageFilter.blur(
-              sigmaX: sigma,
-              sigmaY: sigma,
-              tileMode: ui.TileMode.mirror,
-            ),
-            child: surface,
+      // clip 到卡片圆角，保证模糊不会溢出到卡片之外的留白/沟槽。
+      surface = ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(radius),
+        child: BackdropFilter.grouped(
+          filter: ui.ImageFilter.blur(
+            sigmaX: sigma,
+            sigmaY: sigma,
+            tileMode: ui.TileMode.mirror,
           ),
-        );
-      }
+          child: surface,
+        ),
+      );
     }
 
     return surface;
@@ -444,7 +427,6 @@ class CardBlurViewport extends StatefulWidget {
     this.padding,
     this.controller,
     this.contentExtent,
-    this.useBlurTexture = false,
   });
 
   /// 列表/滚动内容。
@@ -465,12 +447,6 @@ class CardBlurViewport extends StatefulWidget {
 
   /// 显式指定的内容高度（已含内边距）。提供时优先于内部测量。
   final double? contentExtent;
-
-  /// 是否改用「预模糊壁纸纹理」采样（POC，默认关闭）。
-  ///
-  /// true 时模糊层用 [WallpaperBlurPatch]（零 BackdropFilter）；
-  /// 纹理未就绪时仍退回实时 `BackdropFilter.grouped`，保证观感连续。
-  final bool useBlurTexture;
 
   @override
   State<CardBlurViewport> createState() => _CardBlurViewportState();
@@ -669,21 +645,14 @@ class _CardBlurViewportState extends State<CardBlurViewport> {
     required double? height,
     required Widget child,
   }) {
-    final blurLayer = widget.useBlurTexture
-        // POC：整层改成「一次生成的模糊纹理 + 按位置采样」，零 filter。
-        ? WallpaperBlurPatch(
-            radius: widget.radius,
-            sigma: sigma,
-            child: const SizedBox.expand(),
-          )
-        : ClipRSuperellipse(
-            borderRadius: BorderRadius.circular(widget.radius),
-            child: BackdropFilter.grouped(
-              filter: _filterFor(sigma),
-              // 模糊层自身不需要内容，铺满被裁剪区域即可。
-              child: const SizedBox.expand(),
-            ),
-          );
+    final blurLayer = ClipRSuperellipse(
+      borderRadius: BorderRadius.circular(widget.radius),
+      child: BackdropFilter.grouped(
+        filter: _filterFor(sigma),
+        // 模糊层自身不需要内容，铺满被裁剪区域即可。
+        child: const SizedBox.expand(),
+      ),
+    );
     return Stack(
       fit: StackFit.passthrough,
       children: [
