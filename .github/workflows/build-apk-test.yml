@@ -1,0 +1,101 @@
+name: build-apk-test
+on:
+  workflow_dispatch:
+
+env:
+  SENTRY_BACKEND: none
+  GRADLE_OPTS: -Dorg.gradle.vfs.watch=false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+
+      - name: Setup Rust (Android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      - name: Setup Java (Android)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: 'gradle'
+
+      - name: Setup Maven Mirror
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.gradle <<'EOF'
+          def mirror = 'https://maven.aliyun.com/repository/public'
+          def pluginMirror = 'https://maven.aliyun.com/repository/gradle-plugin'
+          def redirect = { RepositoryHandler repositories ->
+              repositories.withType(MavenArtifactRepository).configureEach { repo ->
+                  def host = repo.url?.host
+                  if (host == 'repo.maven.apache.org' || host == 'repo1.maven.org') {
+                      repo.url = mirror
+                  }
+                  if (host == 'plugins.gradle.org') {
+                      repo.url = pluginMirror
+                  }
+              }
+          }
+          beforeSettings { settings ->
+              redirect(settings.pluginManagement.repositories)
+              redirect(settings.dependencyResolutionManagement.repositories)
+          }
+          beforeProject { project ->
+              redirect(project.buildscript.repositories)
+              redirect(project.repositories)
+          }
+          EOF
+
+      - name: Setup Android NDK
+        shell: bash
+        run: |
+          NDK_VERSION="28.2.13676358"
+          SDKMANAGER="${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          NDK_DIR="${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}"
+          if [ ! -d "${NDK_DIR}/toolchains/llvm/prebuilt" ]; then
+            # `yes` may get SIGPIPE when sdkmanager finishes; ignore its status,
+            # then verify the NDK tree strictly below.
+            yes | "${SDKMANAGER}" --install "ndk;${NDK_VERSION}" || true
+          fi
+          test -d "${NDK_DIR}/toolchains/llvm/prebuilt"
+          echo "ANDROID_NDK=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Setup Golang
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: core/go.sum
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Build APK (arm64)
+        shell: bash
+        run: |
+          flutter --version
+          flutter pub get
+          dart run build_runner build
+          dart setup.dart android --arch arm64
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: bettbox-android-arm64-apk
+          path: dist/*.apk
+          if-no-files-found: error
