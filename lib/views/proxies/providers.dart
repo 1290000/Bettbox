@@ -213,10 +213,18 @@ class _ProvidersBodyState extends ConsumerState<ProvidersBody> {
                 ),
               ),
             ];
-            return RouteScrollCacheBuilder(
-              builder: (_, cacheExtent) => CustomScrollView(
-                scrollCacheExtent: cacheExtent,
-                slivers: slivers,
+
+            // 整个 provider 列表只用一层背景模糊（filter 数与条目数无关）。
+            // 列表项左右各缩进 16（卡片列 x=16..w-16），模糊区域同步内缩 16。
+            // 注意：各 section 之间夹着 ListHeader（不在卡片列里），
+            // 模糊层是整块连续的，因此 header 区域背后也会呈现磨砂底。
+            return CardBlurViewport(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: RouteScrollCacheBuilder(
+                builder: (_, cacheExtent) => CustomScrollView(
+                  scrollCacheExtent: cacheExtent,
+                  slivers: slivers,
+                ),
               ),
             );
           },

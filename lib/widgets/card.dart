@@ -394,6 +394,74 @@ class CardSurface extends StatelessWidget {
   }
 }
 
+/// 长列表/滚动区的「单一背景模糊层」。
+///
+/// 与 [CommonCard] / [CardSurface] 的「一个卡片一个 filter」不同，本组件把
+/// **整块列表当作一个背景模糊层**：整个子树只创建一个
+/// [BackdropFilter.grouped]，因此 filter 数量与列表条目数无关，长列表滚动
+/// 时不会随条目数增加昂贵的背景捕获/模糊 pass（参考 BiliPai / Haze 的
+/// `hazeSource` + 单个 `hazeBlur` 模型）。
+///
+/// 列表项自身只负责 `cardColor + translucency` 半透底色，模糊由本组件在
+/// 下层统一完成，透过半透底色呈现磨砂质感；分隔线/分组外框仍由列表项绘制。
+///
+/// 使用约束与细节：
+/// * 必须放在有界约束里（例如 `Expanded` / 有高度的 `LayoutBuilder`），
+///   因为它用 [Stack] 铺满父约束。
+/// * [padding] **只用于把模糊区域对齐到卡片列**（例如列表项左右各缩进 16、
+///   中间行卡片列在 x=16..w-16），不会影响布局或内容尺寸 —— 所以
+///   0%/无壁纸时直接返回原始子树，布局与改动前完全一致。
+/// * 模糊层只裁剪自身（[radius] 圆角），**不裁剪内容**：滚动时半透卡片
+///   不会被圆角切角。
+class CardBlurViewport extends StatelessWidget {
+  const CardBlurViewport({
+    super.key,
+    required this.child,
+    this.radius = 20,
+    this.padding,
+  });
+
+  /// 列表/滚动内容。
+  final Widget child;
+
+  /// 模糊层圆角半径。
+  final double radius;
+
+  /// 模糊区域相对内容区的外扩/收缩（只影响模糊层，不影响布局）。
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final sigma = WallpaperScope.cardBlurSigmaOf(context);
+    if (sigma <= 0) return child;
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        Positioned.fill(
+          child: IgnorePointer(
+            child: Padding(
+              padding: padding ?? EdgeInsets.zero,
+              child: ClipRSuperellipse(
+                borderRadius: BorderRadius.circular(radius),
+                child: BackdropFilter.grouped(
+                  filter: ui.ImageFilter.blur(
+                    sigmaX: sigma,
+                    sigmaY: sigma,
+                    tileMode: ui.TileMode.mirror,
+                  ),
+                  // 模糊层自身不需要内容，铺满被裁剪区域即可。
+                  child: const SizedBox.expand(),
+                ),
+              ),
+            ),
+          ),
+        ),
+        child,
+      ],
+    );
+  }
+}
+
 class _CardPressScale extends StatefulWidget {
   const _CardPressScale({required this.builder});
 

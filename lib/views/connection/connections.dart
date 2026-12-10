@@ -535,28 +535,33 @@ class _ConnectionsViewState extends ConsumerState<ConnectionsView>
         ],
       ),
     );
-    return CommonScrollBar(
-      controller: _scrollController,
-      child: NotificationListener<ScrollNotification>(
-        onNotification: (notification) {
-          if (notification is ScrollStartNotification) {
-            _isScrolling = true;
-          } else if (notification is ScrollEndNotification) {
-            _isScrolling = false;
-            _applyPendingConnections();
-          }
-          return false;
-        },
-        child: autoScroll && dataSource != null
-            ? ScrollToEndBox(
-                controller: _scrollController,
-                dataSource: dataSource,
-                enable: _autoScrollToEnd,
-                reverse: false,
-                onCancelToEnd: _cancelAutoScroll,
-                child: scrollView,
-              )
-            : scrollView,
+    // 整个连接列表只用一个背景模糊层（filter 数与条目数无关）。
+    // 列表项左右各缩进 16（卡片列在 x=16..w-16），故模糊区域同步内缩 16。
+    return CardBlurViewport(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: CommonScrollBar(
+        controller: _scrollController,
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (notification) {
+            if (notification is ScrollStartNotification) {
+              _isScrolling = true;
+            } else if (notification is ScrollEndNotification) {
+              _isScrolling = false;
+              _applyPendingConnections();
+            }
+            return false;
+          },
+          child: autoScroll && dataSource != null
+              ? ScrollToEndBox(
+                  controller: _scrollController,
+                  dataSource: dataSource,
+                  enable: _autoScrollToEnd,
+                  reverse: false,
+                  onCancelToEnd: _cancelAutoScroll,
+                  child: scrollView,
+                )
+              : scrollView,
+        ),
       ),
     );
   }

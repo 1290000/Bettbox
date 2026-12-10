@@ -1,5 +1,4 @@
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
@@ -761,19 +760,14 @@ class ContinuousListItem extends StatelessWidget {
       bottom: isLast ? const Radius.circular(20) : Radius.zero,
     );
 
-    // 卡片模糊：与 CommonCard 一致的 compositor 级实时背景模糊
-    // （BackdropFilter.grouped 自动以真实壁纸为 backdrop）。
-    //
-    // 注意：_ContinuousItemFrame 的 RenderBox 是「满宽」，卡片背景只画在
-    // 左右各缩进 [_ContinuousItemFrame.horizontalInset] 的 _frame 内。
-    // 因此必须让 clip/blur 的盒子正好等于卡片矩形，否则模糊会溢出到两侧
-    // 沟槽、首尾圆角也会落在满宽外框角上。做法：
-    //   Padding(horizontal: inset) 让被裁剪区域 == _frame，
-    //   并把 frame 的 inset 置 0（child 约束/尺寸完全等价，见 _computeLayout）。
-    final sigma = WallpaperScope.cardBlurSigmaOf(context);
+    // 连续列表本身不再逐项做背景模糊：模糊由列表所在的 [CardBlurViewport]
+    // 以「整块一个 filter」的方式统一完成，列表项只负责
+    // `cardColor + translucency` 半透底色与分组外框/分隔线。
+    // 这样 filter 数量与条目数无关，长列表滚动时不会再随条目数增加昂贵的
+    // 背景捕获/模糊 pass。
     final translucency = WallpaperScope.translucencyOf(context);
-    final frame = _ContinuousItemFrame(
-      inset: sigma > 0 ? 0 : _ContinuousItemFrame.horizontalInset,
+    return _ContinuousItemFrame(
+      inset: _ContinuousItemFrame.horizontalInset,
       color: context.colorScheme.cardColor.withValues(alpha: translucency),
       borderRadius: borderRadius,
       dividerColor: isLast ? null : dividerColor,
@@ -783,25 +777,6 @@ class ContinuousListItem extends StatelessWidget {
           ? WallpaperScope.borderSideOf(context.colorScheme)
           : null,
       child: Material(type: MaterialType.transparency, child: child),
-    );
-
-    // 无壁纸 / 模糊 0%：保持原样，不新增任何裁剪/滤镜图层。
-    if (sigma <= 0) return frame;
-    return Padding(
-      padding: const EdgeInsets.symmetric(
-        horizontal: _ContinuousItemFrame.horizontalInset,
-      ),
-      child: ClipRSuperellipse(
-        borderRadius: borderRadius,
-        child: BackdropFilter.grouped(
-          filter: ui.ImageFilter.blur(
-            sigmaX: sigma,
-            sigmaY: sigma,
-            tileMode: ui.TileMode.mirror,
-          ),
-          child: frame,
-        ),
-      ),
     );
   }
 }
