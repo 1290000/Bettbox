@@ -727,6 +727,8 @@ class AppSidebarContainer extends ConsumerWidget {
         ? null
         : context.colorScheme.cardColor.withValues(alpha: look.opacity);
     final cardOpacity = look?.card ?? 0;
+    // 侧栏/标题栏统一的壁纸模糊强度（无壁纸或关闭时为 0 → 不建纹理层）。
+    final sigma = WallpaperScope.barBlurSigmaOf(context);
     final mist = look?.mist ?? const <Color>[];
     final sidebarWidth =
         (isCollapsed ? _sidebarCollapsedWidth : expandedWidth) + leftInset;
@@ -930,16 +932,44 @@ class AppSidebarContainer extends ConsumerWidget {
                       flex: 1,
                       child: RepaintBoundary(
                         child: CustomPaint(
-                          painter: panelColor == null || !system.isDesktop
+                          // 标题条底色改用 foregroundPainter，画在「模糊纹理 + 内容」之上：
+                          // 与侧栏/卡片的「纹理在下、底色/边框在上」层叠语义保持一致，
+                          // 否则不透明的预模糊纹理会把底色覆盖掉。
+                          foregroundPainter:
+                              panelColor == null || !system.isDesktop
                               ? null
                               : _TitleStripPainter(panelColor),
-                          child: ClipRect(
-                            child: MediaQuery.removePadding(
-                              context: context,
-                              removeLeft: true,
-                              removeTop: system.isMacOS,
-                              child: child,
-                            ),
+                          child: Stack(
+                            children: [
+                              // 顶部标题条区域的壁纸模糊纹理（裁到标题条路径）。
+                              // 仅在「桌面 + 侧栏样式 card 有底色 + 模糊强度 > 0」时创建；
+                              // 0%/无壁纸时保持原结构、不建纹理层、不模糊整页。
+                              if (panelColor != null &&
+                                  system.isDesktop &&
+                                  sigma > 0)
+                                Positioned(
+                                  top: 0,
+                                  left: 0,
+                                  right: 0,
+                                  height: kHeaderHeight + wallpaperPanelRadius,
+                                  child: ClipPath(
+                                    clipper: _TitleStripClipper(),
+                                    child: WallpaperBlurPatch(
+                                      radius: wallpaperPanelRadius,
+                                      sigma: sigma,
+                                      child: const SizedBox.expand(),
+                                    ),
+                                  ),
+                                ),
+                              ClipRect(
+                                child: MediaQuery.removePadding(
+                                  context: context,
+                                  removeLeft: true,
+                                  removeTop: system.isMacOS,
+                                  child: child,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ),
@@ -988,19 +1018,29 @@ class _SidebarCard extends StatelessWidget {
   Widget build(BuildContext context) {
     if (opacity == 0) return child;
     final colorScheme = context.colorScheme;
+    // 侧栏/标题栏统一的壁纸模糊强度；0 表示无壁纸或已关闭，保持原结构不建纹理层。
+    final sigma = WallpaperScope.barBlurSigmaOf(context);
+    // 底色 + 超级椭圆圆角 + 壁纸边框作为独立装饰层，始终叠在模糊纹理之上。
+    final surface = DecoratedBox(
+      decoration: ShapeDecoration(
+        color: colorScheme.cardColor.withValues(alpha: opacity),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: WallpaperScope.borderSideOf(colorScheme),
+        ),
+      ),
+      child: child,
+    );
     return Align(
       alignment: Alignment.topCenter,
       heightFactor: 1,
       child: Container(
         margin: const EdgeInsets.symmetric(horizontal: margin),
-        decoration: ShapeDecoration(
-          color: colorScheme.cardColor.withValues(alpha: opacity),
-          shape: RoundedSuperellipseBorder(
-            borderRadius: BorderRadius.circular(14),
-            side: WallpaperScope.borderSideOf(colorScheme),
-          ),
-        ),
-        child: child,
+        // 关键：纹理/模糊必须在底色下方。WallpaperBlurPatch 先绘纹理，
+        // 再把 surface（底色/边框/内容）叠在其上；sigma<=0 时直接用 surface。
+        child: sigma > 0
+            ? WallpaperBlurPatch(radius: 14, sigma: sigma, child: surface)
+            : surface,
       ),
     );
   }
@@ -1032,6 +1072,28 @@ class _TitleStripPainter extends CustomPainter {
   @override
   bool shouldRepaint(_TitleStripPainter oldDelegate) =>
       oldDelegate.color != color;
+}
+
+/// 标题条模糊纹理的裁剪路径，与 [_TitleStripPainter.paint] 的路径完全一致：
+/// 顶部整条 + 左下角按 [wallpaperPanelRadius] 内凹圆角，保证纹理与底色严格重叠。
+class _TitleStripClipper extends CustomClipper<Path> {
+  @override
+  Path getClip(Size size) {
+    const radius = wallpaperPanelRadius;
+    return Path()
+      ..lineTo(size.width, 0)
+      ..lineTo(size.width, kHeaderHeight)
+      ..lineTo(radius, kHeaderHeight)
+      ..arcToPoint(
+        Offset(0, kHeaderHeight + radius),
+        radius: const Radius.circular(radius),
+        clockwise: false,
+      )
+      ..close();
+  }
+
+  @override
+  bool shouldReclip(_TitleStripClipper oldClipper) => false;
 }
 
 String _sidebarLabelOf(PageLabel label) =>
