@@ -387,6 +387,15 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
 
     // 统一使用 [CardSurface]（底色/圆角/壁纸边框/实时模糊），margin 由外层
     // Padding 承担，保证 clip/blur 恰好等于卡片矩形。
+    //
+    // texture 模式（[kUseBlurTextureDefault]）：逐行由 [CardSurface] 做纹理模糊
+    // （enableBlur + useBlurTexture），[WallpaperBlurPatch] 以 radius 16 严格裁剪
+    // 纹理到行卡自身 —— 行间沟槽/圆角外不再出现越界模糊（修复真机截图里
+    // 「模糊超出卡片」的问题）。此模式下外层不再包 [CardBlurViewport]。
+    //
+    // 实时模糊回退模式（texture=false）仍保持 enableBlur:false：整页模糊由外层
+    // [CardBlurViewport] 单个 filter 统一完成，避免逐行 filter 滚动时各自采样
+    // backdrop 出现「模糊偏移/清晰带」，以及 N 行 N 次昂贵的捕获+模糊 pass。
     final card = CardSurface(
       radius: 16,
       // 保持迁移前的平台行底色；且平台行原本无边框，这里显式关闭，
@@ -395,10 +404,8 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
           ? context.colorScheme.surfaceContainerLowest
           : context.colorScheme.surfaceContainerHigh,
       border: false,
-      // 行卡自身不做背景模糊：整页模糊由外层 CardBlurViewport 一个 filter
-      // 统一完成。逐行 filter 会让滚动时每行各自采样 backdrop，出现「模糊
-      // 偏移/清晰带」，且 49 行就是 49 个昂贵的捕获+模糊 pass。
-      enableBlur: false,
+      enableBlur: kUseBlurTextureDefault,
+      useBlurTexture: kUseBlurTextureDefault,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       child: Row(
         children: [
@@ -591,7 +598,9 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
 
     // 行卡内已无 BackdropFilter，RepaintBoundary 只用于隔离单行重绘（状态/延迟
     // 变化时不必重绘整个列表），并作为滚动列表的稳定 ValueKey。
-    // 背景模糊由列表外层的 CardBlurViewport 提供，与该边界无关。
+    // 背景模糊：texture 模式下由行卡自身 [CardSurface] 的纹理 patch 提供（逐行
+    // 裁剪到 radius 16）；实时模糊回退模式下由列表外层的 CardBlurViewport 提供，
+    // 与该边界无关。
     return RepaintBoundary(
       key: ValueKey(platform),
       child: Padding(
@@ -688,6 +697,19 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
           state,
         );
 
+        final tabBarView = TabBarView(
+          controller: _tabController,
+          children: [
+            for (final category in _categories)
+              _buildCategoryPage(
+                category,
+                platformsOf(category),
+                state,
+                showExtraDetails,
+              ),
+          ],
+        );
+
         return AdaptiveSheetScaffold(
           type: widget.type,
           title: appLocalizations.mediaUnlock,
@@ -738,28 +760,22 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
                   isStreaming: selectedCategory == MediaCategory.streaming,
                 ),
                 _buildCategoryTabs(),
-                // 整个 tab 区只用一个静态背景模糊层：分类页在其上横滑，
-                // 切换/滑动时不会出现「pageA 与 pageB 各自 blur 层之间的未模糊竖带」。
-                // 行卡自身不做模糊（见 _buildPlatformRow 的 enableBlur:false），
-                // 汇总卡在滚动区之外，仍是独立的单卡模糊。
-                // 行卡左右各缩进 16（卡片列在 x=16..w-16），故模糊区同步内缩 16。
+                // texture 模式（[kUseBlurTextureDefault]）：行卡逐行做纹理模糊
+                // （见 _buildPlatformRow 的 enableBlur/useBlurTexture），外层不再包
+                // [CardBlurViewport] —— 整块模糊层圆角 20 会覆盖行间沟槽、越出行卡
+                // 圆角 16，产生「模糊超出卡片」的观感；直接铺 TabBarView 即可。
+                //
+                // 实时模糊回退模式：仍用整块 CardBlurViewport 单个静态 filter 统一
+                // 模糊，分类页在其上横滑不会出现未模糊竖带；行卡自身不模糊
+                // （enableBlur:false），行卡左右各缩进 16，模糊区同步内缩 16。
                 Expanded(
-                  child: CardBlurViewport(
-                    radius: 20,
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: TabBarView(
-                      controller: _tabController,
-                      children: [
-                        for (final category in _categories)
-                          _buildCategoryPage(
-                            category,
-                            platformsOf(category),
-                            state,
-                            showExtraDetails,
-                          ),
-                      ],
-                    ),
-                  ),
+                  child: kUseBlurTextureDefault
+                      ? tabBarView
+                      : CardBlurViewport(
+                          radius: 20,
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: tabBarView,
+                        ),
                 ),
               ],
             ),
