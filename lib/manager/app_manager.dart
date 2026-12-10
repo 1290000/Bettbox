@@ -932,13 +932,10 @@ class AppSidebarContainer extends ConsumerWidget {
                       flex: 1,
                       child: RepaintBoundary(
                         child: CustomPaint(
-                          // 标题条底色改用 foregroundPainter，画在「模糊纹理 + 内容」之上：
-                          // 与侧栏/卡片的「纹理在下、底色/边框在上」层叠语义保持一致，
-                          // 否则不透明的预模糊纹理会把底色覆盖掉。
-                          foregroundPainter:
-                              panelColor == null || !system.isDesktop
-                              ? null
-                              : _TitleStripPainter(panelColor),
+                          // 标题条底色层不再用 painter/foregroundPainter，而是作为 Stack 中
+                          // 位于模糊纹理之上、内容之下的一层（见下）。层叠顺序为：
+                          // 模糊纹理（最下）→ 标题条底色（中）→ ClipRect 内容（最上）。
+                          painter: null,
                           child: Stack(
                             children: [
                               // 顶部标题条区域的壁纸模糊纹理（裁到标题条路径）。
@@ -958,6 +955,19 @@ class AppSidebarContainer extends ConsumerWidget {
                                       radius: wallpaperPanelRadius,
                                       sigma: sigma,
                                       child: const SizedBox.expand(),
+                                    ),
+                                  ),
+                                ),
+                              // 标题条底色：叠在模糊纹理之上、内容之下，且不拦截交互。
+                              if (panelColor != null && system.isDesktop)
+                                Positioned(
+                                  top: 0,
+                                  left: 0,
+                                  right: 0,
+                                  height: kHeaderHeight + wallpaperPanelRadius,
+                                  child: IgnorePointer(
+                                    child: CustomPaint(
+                                      painter: _TitleStripPainter(panelColor),
                                     ),
                                   ),
                                 ),
