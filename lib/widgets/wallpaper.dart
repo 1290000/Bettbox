@@ -734,6 +734,8 @@ class WallpaperBlurTexture extends ChangeNotifier {
     if (_demand == 1) {
       // 首个消费者到来时还没纹理（请求可能早于消费者登记），补一次生成。
       if (_source != null && _image == null) _dirty = true;
+      // 真正被使用起来了 → 才允许「首帧后 idle」跑一次缓存清理（默认包不碰磁盘）。
+      _cache.scheduleMaintenance();
       _schedule();
     }
   }
@@ -804,8 +806,9 @@ class WallpaperBlurTexture extends ChangeNotifier {
     _sourceInfo = sourceInfo;
     _devicePixelRatio = devicePixelRatio;
     _dirty = true;
-    // 顺带在「首帧后 idle」跑一次缓存清理（只有纹理功能真的被使用时才会落到这里）。
-    _cache.scheduleMaintenance();
+    // 只有确实存在消费者（有 patch 在用纹理）时才允许「首帧后 idle」跑一次缓存清理：
+    // 默认包（无 BLUR_TEXTURE）`_demand == 0`，绝不能在默认路径上创建缓存目录或 prune。
+    if (_demand > 0) _cache.scheduleMaintenance();
     _schedule();
   }
 
