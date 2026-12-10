@@ -815,10 +815,12 @@ class AppSidebarContainer extends ConsumerWidget {
                 // 直接用 barBlurSigmaOf 作为 sigma，滑块 1%~100% 立即生效；
                 // 只建 2 个 filter，性能可接受；0%/无壁纸时 barSigma==0 不创建任何 filter。
                 // 两层均置于 Stack 最底层（Row 之前），仅模糊其后的壁纸，不拦截交互。
+                // 无缝且不重叠：整条标题行 = 左段（侧栏层，宽 sidebarWidth，含标题左上角）
+                // + 右段（顶部层，left=sidebarWidth，覆盖内容区顶栏）。
                 if (barSigma > 0)
                   Positioned(
                     top: 0,
-                    left: 0,
+                    left: sidebarWidth,
                     right: 0,
                     height: _headerHeight,
                     child: IgnorePointer(
@@ -836,7 +838,7 @@ class AppSidebarContainer extends ConsumerWidget {
                   ),
                 if (barSigma > 0)
                   Positioned(
-                    top: _headerHeight,
+                    top: 0,
                     left: 0,
                     bottom: 0,
                     width: sidebarWidth,
