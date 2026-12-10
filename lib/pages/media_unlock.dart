@@ -738,18 +738,27 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
                   isStreaming: selectedCategory == MediaCategory.streaming,
                 ),
                 _buildCategoryTabs(),
+                // 整个 tab 区只用一个静态背景模糊层：分类页在其上横滑，
+                // 切换/滑动时不会出现「pageA 与 pageB 各自 blur 层之间的未模糊竖带」。
+                // 行卡自身不做模糊（见 _buildPlatformRow 的 enableBlur:false），
+                // 汇总卡在滚动区之外，仍是独立的单卡模糊。
+                // 行卡左右各缩进 16（卡片列在 x=16..w-16），故模糊区同步内缩 16。
                 Expanded(
-                  child: TabBarView(
-                    controller: _tabController,
-                    children: [
-                      for (final category in _categories)
-                        _buildCategoryPage(
-                          category,
-                          platformsOf(category),
-                          state,
-                          showExtraDetails,
-                        ),
-                    ],
+                  child: CardBlurViewport(
+                    radius: 20,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: TabBarView(
+                      controller: _tabController,
+                      children: [
+                        for (final category in _categories)
+                          _buildCategoryPage(
+                            category,
+                            platformsOf(category),
+                            state,
+                            showExtraDetails,
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ],
@@ -789,48 +798,41 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
       platforms,
       state,
     );
-    // 整个分类列表只用一个背景模糊层（filter 数与行数无关）：
-    // 行卡自身不再挂 BackdropFilter（见 _buildPlatformRow 的 enableBlur:false），
-    // 避免逐行 filter 在滚动时 backdrop 采样滞后造成的「模糊偏移/清晰带」。
-    // 行卡左右各缩进 16（卡片列在 x=16..w-16），故模糊区域同步内缩 16。
-    // 汇总卡在滚动区之外（Column 里 TabBarView 之上），不受此处影响。
-    return CardBlurViewport(
-      radius: 20,
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: CustomScrollView(
-        key: PageStorageKey(category),
-        slivers: [
-          ..._buildStatusSectionSlivers(
-            title: category == MediaCategory.streaming
-                ? appLocalizations.mediaUnlocked
-                : appLocalizations.unlocked,
-            icon: Icons.check_circle_outline_rounded,
-            color: mediaUnlockGreen,
-            platforms: unlockedList,
-            state: state,
-            showExtraDetails: showExtraDetails,
-          ),
-          ..._buildStatusSectionSlivers(
-            title: appLocalizations.notUnlocked,
-            icon: Icons.cancel_outlined,
-            color: context.colorScheme.error,
-            platforms: blockedList,
-            state: state,
-            showExtraDetails: showExtraDetails,
-          ),
-          ..._buildStatusSectionSlivers(
-            title: appLocalizations.other,
-            icon: Icons.help_outline_rounded,
-            color: mediaUnlockOrange,
-            platforms: otherList,
-            state: state,
-            showExtraDetails: showExtraDetails,
-          ),
-          SliverToBoxAdapter(
-            child: SizedBox(height: globalState.isAndroidTV ? 48.0 : 24.0),
-          ),
-        ],
-      ),
+    // 分类页只负责滚动内容本身：背景模糊由外层包住整个 TabBarView 的
+    // [CardBlurViewport] 统一提供（1 个静态 filter，切换分类无未模糊竖带）。
+    return CustomScrollView(
+      key: PageStorageKey(category),
+      slivers: [
+        ..._buildStatusSectionSlivers(
+          title: category == MediaCategory.streaming
+              ? appLocalizations.mediaUnlocked
+              : appLocalizations.unlocked,
+          icon: Icons.check_circle_outline_rounded,
+          color: mediaUnlockGreen,
+          platforms: unlockedList,
+          state: state,
+          showExtraDetails: showExtraDetails,
+        ),
+        ..._buildStatusSectionSlivers(
+          title: appLocalizations.notUnlocked,
+          icon: Icons.cancel_outlined,
+          color: context.colorScheme.error,
+          platforms: blockedList,
+          state: state,
+          showExtraDetails: showExtraDetails,
+        ),
+        ..._buildStatusSectionSlivers(
+          title: appLocalizations.other,
+          icon: Icons.help_outline_rounded,
+          color: mediaUnlockOrange,
+          platforms: otherList,
+          state: state,
+          showExtraDetails: showExtraDetails,
+        ),
+        SliverToBoxAdapter(
+          child: SizedBox(height: globalState.isAndroidTV ? 48.0 : 24.0),
+        ),
+      ],
     );
   }
 }
