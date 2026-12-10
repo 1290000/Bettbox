@@ -1371,10 +1371,11 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
       _trackMotion = true;
     } else {
       position.isScrollingNotifier.addListener(_handleScrollActivity);
-      // 绑定瞬间可能正处于 overscroll 收尾（position 已 idle 但 stretch 还在跑）：
-      // 按当前状态决定是否每帧检查，并给一个宽限窗口兜住收尾。
+      // 绑定瞬间只镜像当前滚动状态，**不开宽限窗口**：打开一个含大量
+      // CommonCard 的页面时所有 patch 会同时绑定，若一律开 600ms 窗口，就会在
+      // 「页面打开」的转场帧里产生 N 次几何检查的突发（压测时也更容易看出来）。
+      // 万一绑定那一刻正处于回弹收尾，由 1/10 心跳兜底（最坏 ~10 帧后自愈）。
       _trackMotion = position.isScrollingNotifier.value;
-      if (!_trackMotion) _openGraceWindow();
     }
     markNeedsPaint();
   }
