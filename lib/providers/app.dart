@@ -719,8 +719,8 @@ class Wallpaper extends _$Wallpaper {
   WallpaperSpec? _spec;
   WallpaperPicture? _picture;
 
-  /// 当前壁纸文件的指纹（路径 + modified + size），供预模糊纹理缓存做源标识。
-  String _sourceKey = '';
+  /// 当前壁纸文件指纹（路径 + mtime + size），供预模糊纹理缓存做源标识与有效性校验。
+  WallpaperSourceInfo _sourceInfo = emptyWallpaperSource;
 
   @override
   WallpaperFrame? build() {
@@ -776,24 +776,28 @@ class Wallpaper extends _$Wallpaper {
     if (isChanged) {
       _replace(spec, await _prepare(spec));
       // 壁纸文件指纹（绝对路径 + modified + size）：预模糊纹理磁盘缓存的源标识，
-      // 换图或重新保存同一路径的文件都会让它变化。
-      _sourceKey = await _sourceKeyOf(spec.path);
+      // 换图或重新保存同一路径的文件都会让它变化，并让旧缓存条目被自动清理。
+      _sourceInfo = await _sourceInfoOf(spec.path);
     }
     final picture = _picture;
     state = picture == null
         ? null
-        : layoutWallpaper(picture, request, sourceKey: _sourceKey);
+        : layoutWallpaper(picture, request, source: _sourceInfo);
     if (reduced && isChanged) SchedulerBinding.instance.scheduleForcedFrame();
   }
 
-  /// 壁纸文件指纹：`绝对路径|modifiedMs|size`。读不到 stat 时退化为路径。
-  Future<String> _sourceKeyOf(String path) async {
+  /// 壁纸文件指纹：`(path, modifiedMs, size)`。读不到 stat 时 mtime/size 记 0。
+  Future<WallpaperSourceInfo> _sourceInfoOf(String path) async {
     try {
       final stat = await File(path).stat();
-      return '$path|${stat.modified.millisecondsSinceEpoch}|${stat.size}';
+      return (
+        path: path,
+        modifiedMs: stat.modified.millisecondsSinceEpoch,
+        size: stat.size,
+      );
     } catch (error) {
-      commonPrint.warn('Wallpaper source key failed: $error');
-      return path;
+      commonPrint.warn('Wallpaper source stat failed: $error');
+      return (path: path, modifiedMs: 0, size: 0);
     }
   }
 

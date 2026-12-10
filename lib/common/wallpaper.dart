@@ -66,6 +66,19 @@ typedef WallpaperSidebarLook = ({
   List<Color> mist,
 });
 
+/// 壁纸源文件指纹（绝对路径 + mtime + size）。
+///
+/// 预模糊纹理磁盘缓存用它判断「源是否还有效」：源文件被删除 / 被重新保存
+/// （mtime、size 变化）时，对应缓存条目会被自动清理。
+typedef WallpaperSourceInfo = ({String path, int modifiedMs, int size});
+
+/// 空指纹（无源文件，例如壁纸设置页的预览）。
+const WallpaperSourceInfo emptyWallpaperSource = (
+  path: '',
+  modifiedMs: 0,
+  size: 0,
+);
+
 typedef WallpaperFrame = ({
   ui.Image image,
   Offset focus,
@@ -83,6 +96,9 @@ typedef WallpaperFrame = ({
   /// 只与「决定纹理像素内容」的因素有关：壁纸文件指纹、focus、stops、page 颜色。
   /// 透明度等纯观感参数**不在**里面 —— 调透明度不会让纹理缓存失效。
   String cacheKey,
+
+  /// 壁纸源文件指纹（供缓存做「源有效性」校验与 manifest 记录）。
+  WallpaperSourceInfo source,
 });
 
 typedef WallpaperRequest = ({
@@ -360,7 +376,7 @@ String stableDigest(String value, {int length = 40}) {
 /// * **仅透明度变化不变 key**：stops 只记录 at/alpha 比例，与 `opacity` 无关，
 ///   所以拖透明度滑块不会让纹理缓存失效。
 String wallpaperBlurCacheKey({
-  required String source,
+  required WallpaperSourceInfo source,
   required Offset focus,
   required List<WallpaperStop> stops,
   required Color page,
@@ -374,7 +390,7 @@ String wallpaperBlurCacheKey({
       ..write(';');
   }
   return [
-    source,
+    '${source.path}|${source.modifiedMs}|${source.size}',
     'focus=${focus.dx.toStringAsFixed(4)},${focus.dy.toStringAsFixed(4)}',
     'stops=${stops.isEmpty ? '-' : stableDigest(buffer.toString(), length: 16)}',
     'page=${page.toARGB32().toRadixString(16)}',
@@ -580,9 +596,9 @@ WallpaperFrame layoutWallpaper(
   WallpaperPicture picture,
   WallpaperRequest request, {
 
-  /// 壁纸文件指纹（绝对路径 + modified + size），由 provider 侧计算后传入；
-  /// 只有它才让「换图/改图」真正失效纹理缓存。
-  String sourceKey = '',
+  /// 壁纸源文件指纹（绝对路径 + mtime + size），由 provider 侧计算后传入；
+  /// 只有它才让「换图/改图」真正失效纹理缓存，也用于缓存的「源有效性」校验。
+  WallpaperSourceInfo source = emptyWallpaperSource,
 }) {
   final (:props, :scheme, :size, ratio: _, :head, :blend) = request;
   final (:image, :isCropped, :sourceSize, :sample) = picture;
@@ -734,11 +750,12 @@ WallpaperFrame layoutWallpaper(
     veil: math.max(props.veil ?? autoVeil, veilLimit),
     floors: (title: titleLimit, opacity: opacityLimit, veil: veilLimit),
     cacheKey: wallpaperBlurCacheKey(
-      source: sourceKey.isEmpty ? (props.file ?? '') : sourceKey,
+      source: source,
       focus: frameFocus,
       stops: stops,
       page: page,
     ),
+    source: source,
   );
 }
 

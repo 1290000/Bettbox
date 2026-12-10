@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -236,6 +237,7 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
       veil: next.veil,
       floors: next.floors,
       cacheKey: next.cacheKey,
+      source: next.source,
     );
   }
 
@@ -280,6 +282,7 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
       sigma: sigma,
       devicePixelRatio: devicePixelRatio,
       cacheKey: frame?.cacheKey ?? '',
+      sourceInfo: frame?.source ?? emptyWallpaperSource,
     );
   }
 
@@ -681,8 +684,15 @@ class WallpaperBlurTexture extends ChangeNotifier {
   /// 由 [WallpaperFrame.cacheKey] 派生的磁盘缓存键（含纹理尺寸/sigma/dpr）。
   String _diskKey = '';
 
-  /// 磁盘缓存（跨冷启动）：`<support>/wallpaper_blur_cache/<key>.png`。
-  final _WallpaperBlurDiskCache _cache = _WallpaperBlurDiskCache();
+  /// 当前纹理对应的壁纸源文件指纹（写进缓存 manifest，供有效性校验）。
+  WallpaperSourceInfo _sourceInfo = emptyWallpaperSource;
+
+  /// 最近一次请求的 devicePixelRatio（写进 manifest，便于诊断/校验）。
+  double _devicePixelRatio = 1;
+
+  /// 磁盘缓存（跨冷启动）：`<support>/wallpaper_blur_cache/<key>.png` + manifest。
+  /// 全局单例：manifest 与清理状态在进程内只维护一份。
+  final _WallpaperBlurDiskCache _cache = _WallpaperBlurDiskCache.instance;
 
   /// 待回收的 `ui.Image`：延迟到帧末再 dispose，避免与当帧绘制竞争。
   final List<ui.Image> _retired = <ui.Image>[];
@@ -755,6 +765,7 @@ class WallpaperBlurTexture extends ChangeNotifier {
     required double sigma,
     required double devicePixelRatio,
     required String cacheKey,
+    required WallpaperSourceInfo sourceInfo,
   }) {
     if (_disposed) return;
     final scale = scaleFor(size, devicePixelRatio);
@@ -790,7 +801,11 @@ class WallpaperBlurTexture extends ChangeNotifier {
     _requestedSigma = sigma;
     _requestedScale = scale;
     _diskKey = diskKey;
+    _sourceInfo = sourceInfo;
+    _devicePixelRatio = devicePixelRatio;
     _dirty = true;
+    // 顺带在「首帧后 idle」跑一次缓存清理（只有纹理功能真的被使用时才会落到这里）。
+    _cache.scheduleMaintenance();
     _schedule();
   }
 
@@ -871,13 +886,19 @@ class WallpaperBlurTexture extends ChangeNotifier {
 
   /// 命中磁盘缓存 → 解码成 `ui.Image` 直接换上（不跑高斯）。
   ///
-  /// 解码失败/文件损坏时 `_cache.load` 会删掉坏文件并返回 null → 上层回退生成并覆盖。
+  /// 解码失败/文件损坏/尺寸不符时 `_cache.load` 会删掉坏文件并返回 null →
+  /// 上层回退生成并覆盖。
   Future<bool> _tryLoadFromCache() async {
     final key = _diskKey;
     if (_disposed || key.isEmpty || _demand <= 0 || !_dirty) return false;
+    final (width, height) = _textureSizeOf(_size, _requestedScale);
     ui.Image? image;
     try {
-      image = await _cache.load(key);
+      image = await _cache.load(
+        key,
+        textureWidth: width,
+        textureHeight: height,
+      );
     } catch (error) {
       debugPrint('WallpaperBlurTexture: cache load failed: $error');
       image = null;
@@ -903,7 +924,9 @@ class WallpaperBlurTexture extends ChangeNotifier {
       size: _size,
       sigma: _requestedSigma,
       scale: _requestedScale,
+      devicePixelRatio: _devicePixelRatio,
       diskKey: _diskKey,
+      sourceInfo: _sourceInfo,
     );
     _dirty = false;
     final ticket = ++_ticket;
@@ -924,7 +947,7 @@ class WallpaperBlurTexture extends ChangeNotifier {
     }
     _commit(next, request.scale, request.size);
     // 异步落盘（PNG 编码 + 写文件），延后一点避免与交叉淡入那几帧抢时间。
-    _saveToCacheLater(request.diskKey, next);
+    _saveToCacheLater(request, next);
   }
 
   /// 把一张纹理交给「当前」显示，并作废所有在途的生成/加载。
@@ -940,11 +963,22 @@ class WallpaperBlurTexture extends ChangeNotifier {
   }
 
   /// 生成成功后异步写缓存（失败静默，不影响功能）。
-  void _saveToCacheLater(String key, ui.Image image) {
+  void _saveToCacheLater(_BlurRequest request, ui.Image image) {
+    final key = request.diskKey;
     if (key.isEmpty) return;
+    final (width, height) = _textureSizeOf(request.size, request.scale);
+    // 延迟一点：避免 PNG 编码/GPU 读回与交叉淡入那几帧抢时间。
     Future<void>.delayed(const Duration(milliseconds: 800), () async {
       if (_disposed) return;
-      await _cache.save(key, image);
+      await _cache.save(
+        key: key,
+        image: image,
+        source: request.sourceInfo,
+        sigma: request.sigma,
+        devicePixelRatio: request.devicePixelRatio,
+        textureWidth: width,
+        textureHeight: height,
+      );
     });
   }
 
@@ -1051,9 +1085,13 @@ typedef _BlurRequest = ({
   Size size,
   double sigma,
   double scale,
+  double devicePixelRatio,
 
   /// 本次生成结果对应的磁盘缓存键（生成成功后按它落盘）。
   String diskKey,
+
+  /// 本次生成结果对应的壁纸源文件指纹（写进缓存 manifest）。
+  WallpaperSourceInfo sourceInfo,
 });
 
 /// 磁盘缓存键：`hash(cacheKey | 纹理像素宽高 | sigma | dpr)`。
@@ -1073,18 +1111,47 @@ String buildBlurTextureCacheKey({
   length: 32,
 );
 
-/// 预模糊纹理的**磁盘缓存**（跨冷启动）。
+/// 预模糊纹理的**磁盘缓存**（跨冷启动 + 自动清理）。
 ///
-/// * 目录：`getApplicationSupportDirectory()/wallpaper_blur_cache/<key>.png`
+/// * 目录：`getApplicationSupportDirectory()/wallpaper_blur_cache/`
 ///   —— 用 Application Support 而不是系统 temp，避免被系统随手清掉；
-/// * LRU 只保留最近 [_maxEntries] 个（按文件 mtime，命中即刷新 mtime）；
-/// * 任何 IO/解码失败都静默降级为「当作未命中」，不影响功能。
+/// * 每个纹理 `<key>.png`，同目录一份 `manifest.json` 记录元数据（见
+///   [_BlurCacheEntry]）；
+/// * **清理**：首帧后 idle 跑一次，每次写入后也跑一次；
+///   无效（源文件不存在/指纹不符、PNG 尺寸不符）、过期（TTL 30 天）、
+///   超容量（>3 份 或 >64MB，按 lastUsedMs 最旧淘汰）都会被删（png + manifest 项一起）。
+/// * 任何 IO/解码/写 manifest 失败都静默降级，不影响功能。
 class _WallpaperBlurDiskCache {
-  /// 保留的缓存条目数。
-  static const int _maxEntries = 3;
+  _WallpaperBlurDiskCache._();
+
+  /// 全局单例：manifest / 淘汰状态只在进程内维护一份，清理也只跑一次。
+  static final _WallpaperBlurDiskCache instance = _WallpaperBlurDiskCache._();
+
+  /// 最多保留的缓存份数。
+  static const int maxEntries = 3;
+
+  /// 缓存目录总字节上限（64MB）。
+  static const int maxTotalBytes = 64 * 1024 * 1024;
+
+  /// 过期时间（30 天未使用即淘汰）。
+  static const Duration ttl = Duration(days: 30);
+
   static const String _folderName = 'wallpaper_blur_cache';
+  static const String _manifestName = 'manifest.json';
 
   Future<Directory?>? _directory;
+
+  /// 内存中的 manifest（避免每次读写都落盘/解析）。
+  Map<String, _BlurCacheEntry>? _entries;
+  Timer? _manifestWriteTimer;
+  bool _maintenanceScheduled = false;
+  bool _maintenanceDone = false;
+
+  /// manifest 曾解析失败：此时**跳过孤儿 png 清理**，避免把仍有效的缓存全删掉。
+  bool _manifestUnreadable = false;
+
+  /// 串行化清理（save 后与 idle 维护可能同时触发）。
+  Future<void>? _pruning;
 
   Future<Directory?> _resolveDirectory() async {
     final pending = _directory ??= _createDirectory();
@@ -1109,39 +1176,138 @@ class _WallpaperBlurDiskCache {
     return directory;
   }
 
-  File _fileOf(Directory directory, String key) =>
+  File _pngOf(Directory directory, String key) =>
       File('${directory.path}${Platform.pathSeparator}$key.png');
 
-  /// 读缓存；不存在/损坏返回 null（损坏时顺手删掉，让上层重新生成并覆盖）。
-  Future<ui.Image?> load(String key) async {
+  File _manifestOf(Directory directory) =>
+      File('${directory.path}${Platform.pathSeparator}$_manifestName');
+
+  // ---------------------------------------------------------------- manifest
+
+  Future<Map<String, _BlurCacheEntry>> _loadManifest(
+    Directory directory,
+  ) async {
+    final cached = _entries;
+    if (cached != null) return cached;
+    final entries = <String, _BlurCacheEntry>{};
+    try {
+      final file = _manifestOf(directory);
+      if (await file.exists()) {
+        final decoded = jsonDecode(await file.readAsString());
+        final rawEntries = decoded is Map ? decoded['entries'] : null;
+        if (rawEntries is Map) {
+          rawEntries.forEach((key, value) {
+            if (key is! String) return;
+            final entry = _BlurCacheEntry.fromJson(key, value);
+            if (entry != null) entries[key] = entry;
+          });
+        }
+      }
+    } catch (error) {
+      // manifest 损坏：本次跳过孤儿清理（不删仍有效的 png），后续写入会覆盖重建。
+      _manifestUnreadable = true;
+      debugPrint('WallpaperBlurTexture: manifest read failed: $error');
+    }
+    return _entries = entries;
+  }
+
+  /// 合并写 manifest（400ms 去抖）：命中更新 lastUsedMs、清理等高频改动不会频繁 IO。
+  void _scheduleManifestWrite() {
+    _manifestWriteTimer?.cancel();
+    _manifestWriteTimer = Timer(const Duration(milliseconds: 400), () {
+      _manifestWriteTimer = null;
+      unawaited(_flushManifest());
+    });
+  }
+
+  Future<void> _flushManifest() async {
+    _manifestWriteTimer?.cancel();
+    _manifestWriteTimer = null;
+    final directory = await _resolveDirectory();
+    final entries = _entries;
+    if (directory == null || entries == null) return;
+    try {
+      final payload = jsonEncode({
+        'version': 1,
+        'entries': {
+          for (final entry in entries.values) entry.key: entry.toJson(),
+        },
+      });
+      final file = _manifestOf(directory);
+      final temp = File('${file.path}.tmp');
+      await temp.writeAsString(payload, flush: true);
+      try {
+        await temp.rename(file.path);
+      } catch (_) {
+        // Windows 上目标存在时 rename 可能失败：退回直接覆盖写。
+        await file.writeAsString(payload, flush: true);
+        try {
+          await temp.delete();
+        } catch (_) {}
+      }
+    } catch (error) {
+      debugPrint('WallpaperBlurTexture: manifest write failed: $error');
+    }
+  }
+
+  // ------------------------------------------------------------------- 读写
+
+  /// 读缓存；不存在/损坏/尺寸不符返回 null（损坏时顺手删掉，让上层回退生成）。
+  Future<ui.Image?> load(
+    String key, {
+    required int textureWidth,
+    required int textureHeight,
+  }) async {
     final directory = await _resolveDirectory();
     if (directory == null) return null;
-    final file = _fileOf(directory, key);
+    final entries = await _loadManifest(directory);
+    final entry = entries[key];
+    if (entry == null) return null;
+    if (entry.textureWidth != textureWidth ||
+        entry.textureHeight != textureHeight) {
+      entries.remove(key);
+      _scheduleManifestWrite();
+      return null;
+    }
+    final file = _pngOf(directory, key);
     try {
-      if (!await file.exists()) return null;
-      final bytes = await file.readAsBytes();
-      if (bytes.isEmpty) return null;
-      final image = await _decodePng(bytes);
-      // 命中即刷新 mtime，作为 LRU 的「最近使用」标记。
-      try {
-        await file.setLastModified(DateTime.now());
-      } catch (_) {
-        // 刷新 mtime 失败不影响命中。
+      if (!await file.exists()) {
+        entries.remove(key);
+        _scheduleManifestWrite();
+        return null;
       }
+      final bytes = await file.readAsBytes();
+      if (bytes.isEmpty) throw const FormatException('empty blur texture');
+      final image = await _decodePng(bytes);
+      if (image.width != textureWidth || image.height != textureHeight) {
+        image.dispose();
+        throw const FormatException('blur texture size mismatch');
+      }
+      // 命中：更新「最近使用」时间（异步写 manifest，不阻塞帧）。
+      entry.lastUsedMs = DateTime.now().millisecondsSinceEpoch;
+      _scheduleManifestWrite();
       return image;
     } catch (error) {
-      debugPrint('WallpaperBlurTexture: cache decode failed: $error');
+      debugPrint('WallpaperBlurTexture: cache read failed: $error');
+      entries.remove(key);
+      _scheduleManifestWrite();
       try {
         await file.delete();
-      } catch (_) {
-        // 删除失败无所谓，下次还会当作未命中。
-      }
+      } catch (_) {}
       return null;
     }
   }
 
-  /// 写缓存并做 LRU 淘汰（异步、失败静默）。
-  Future<void> save(String key, ui.Image image) async {
+  /// 写缓存 + 更新 manifest + 立即清理一次（异步、失败静默）。
+  Future<void> save({
+    required String key,
+    required ui.Image image,
+    required WallpaperSourceInfo source,
+    required double sigma,
+    required double devicePixelRatio,
+    required int textureWidth,
+    required int textureHeight,
+  }) async {
     final directory = await _resolveDirectory();
     if (directory == null) return;
     try {
@@ -1151,11 +1317,159 @@ class _WallpaperBlurDiskCache {
         data.offsetInBytes,
         data.lengthInBytes,
       );
-      await _fileOf(directory, key).writeAsBytes(bytes, flush: true);
-      await _prune(directory);
+      await _pngOf(directory, key).writeAsBytes(bytes, flush: true);
+      final entries = await _loadManifest(directory);
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final previous = entries[key];
+      entries[key] = _BlurCacheEntry(
+        key: key,
+        sourcePath: source.path,
+        sourceMtimeMs: source.modifiedMs,
+        sourceSize: source.size,
+        textureWidth: textureWidth,
+        textureHeight: textureHeight,
+        sigma: sigma,
+        devicePixelRatio: devicePixelRatio,
+        bytes: bytes.length,
+        lastUsedMs: now,
+        createdAtMs: previous?.createdAtMs ?? now,
+      );
+      await _flushManifest();
+      await prune();
     } catch (error) {
       debugPrint('WallpaperBlurTexture: cache save failed: $error');
     }
+  }
+
+  // ------------------------------------------------------------------- 清理
+
+  /// 首帧之后、事件循环空闲时跑一次清理（不占冷启动关键路径，进程内只跑一次）。
+  void scheduleMaintenance() {
+    if (_maintenanceScheduled || _maintenanceDone) return;
+    _maintenanceScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _maintenanceScheduled = false;
+      if (_maintenanceDone) return;
+      _maintenanceDone = true;
+      // 零延迟 Timer 在事件循环下一拍执行，此时 SchedulerPhase 已是 idle。
+      Timer(Duration.zero, () {
+        if (SchedulerBinding.instance.schedulerPhase != SchedulerPhase.idle) {
+          Timer(const Duration(seconds: 2), () => unawaited(prune()));
+          return;
+        }
+        unawaited(prune());
+      });
+    });
+  }
+
+  /// 无效 / 过期 / 超容量 三类淘汰，全部执行后同步删除文件与 manifest 项。
+  ///
+  /// 串行化：save 后与 idle 维护可能同时触发，避免并发删同一文件/抢 manifest。
+  Future<void> prune() =>
+      _pruning ??= _pruneImpl().whenComplete(() => _pruning = null);
+
+  Future<void> _pruneImpl() async {
+    final directory = await _resolveDirectory();
+    if (directory == null) return;
+    final entries = await _loadManifest(directory);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final removed = <String>{};
+
+    // 1) 无效：PNG 缺失/尺寸不符；源文件不存在/指纹不符。
+    for (final entry in entries.values.toList()) {
+      final file = _pngOf(directory, entry.key);
+      FileStat? stat;
+      try {
+        stat = await file.stat();
+      } catch (_) {}
+      if (stat == null || stat.type != FileSystemEntityType.file) {
+        removed.add(entry.key);
+        continue;
+      }
+      if (entry.sourcePath.isNotEmpty) {
+        FileStat sourceStat;
+        try {
+          sourceStat = await File(entry.sourcePath).stat();
+        } catch (_) {
+          removed.add(entry.key);
+          continue;
+        }
+        if (sourceStat.type == FileSystemEntityType.notFound) {
+          removed.add(entry.key);
+          continue;
+        }
+        // mtime/size 都记为 0 表示当时没 stat 成功，只做「文件存在」校验。
+        final hasFingerprint =
+            entry.sourceMtimeMs != 0 || entry.sourceSize != 0;
+        if (hasFingerprint &&
+            (sourceStat.modified.millisecondsSinceEpoch !=
+                    entry.sourceMtimeMs ||
+                sourceStat.size != entry.sourceSize)) {
+          removed.add(entry.key);
+          continue;
+        }
+      }
+      // 只读 PNG 头（24 字节）校验尺寸，不整图解码 —— 成本极低。
+      final size = await _pngSize(file);
+      if (size == null ||
+          size.$1 != entry.textureWidth ||
+          size.$2 != entry.textureHeight) {
+        removed.add(entry.key);
+        continue;
+      }
+      // 以实际文件大小为准（外部可能改过）。
+      entry.bytes = stat.size;
+    }
+
+    // 2) 过期：TTL 30 天未使用。
+    for (final entry in entries.values) {
+      if (removed.contains(entry.key)) continue;
+      if (now - entry.lastUsedMs > ttl.inMilliseconds) {
+        removed.add(entry.key);
+      }
+    }
+
+    // 3) 容量：最多 maxEntries 份 且 总字节 ≤ maxTotalBytes，按 lastUsedMs 最旧淘汰。
+    final alive =
+        entries.values.where((entry) => !removed.contains(entry.key)).toList()
+          ..sort((a, b) => a.lastUsedMs.compareTo(b.lastUsedMs));
+    var totalBytes = alive.fold<int>(0, (sum, entry) => sum + entry.bytes);
+    var count = alive.length;
+    for (final entry in alive) {
+      if (count <= maxEntries && totalBytes <= maxTotalBytes) break;
+      removed.add(entry.key);
+      totalBytes -= entry.bytes;
+      count--;
+    }
+
+    // 4) 执行删除（png + manifest 项），并清理孤儿文件。
+    var changed = false;
+    for (final key in removed) {
+      entries.remove(key);
+      changed = true;
+      try {
+        await _pngOf(directory, key).delete();
+      } catch (_) {}
+    }
+    if (!_manifestUnreadable) {
+      try {
+        await for (final entity in directory.list()) {
+          if (entity is! File) continue;
+          final name = entity.uri.pathSegments.last;
+          if (!name.endsWith('.png')) continue;
+          final key = name.substring(0, name.length - '.png'.length);
+          if (entries.containsKey(key)) continue;
+          // 没有 manifest 项的孤儿 png → 删除。
+          try {
+            await entity.delete();
+            changed = true;
+          } catch (_) {}
+        }
+      } catch (error) {
+        debugPrint('WallpaperBlurTexture: cache sweep failed: $error');
+      }
+    }
+    if (changed) await _flushManifest();
   }
 
   Future<ui.Image> _decodePng(Uint8List bytes) async {
@@ -1167,25 +1481,108 @@ class _WallpaperBlurDiskCache {
     }
   }
 
-  Future<void> _prune(Directory directory) async {
+  /// 只读 PNG 头拿宽高（8 字节签名 + 4 字节长度 + `IHDR` + 4 宽 + 4 高）。
+  Future<(int, int)?> _pngSize(File file) async {
+    RandomAccessFile? handle;
     try {
-      final entries = <(File, DateTime)>[];
-      await for (final entity in directory.list()) {
-        if (entity is! File || !entity.path.endsWith('.png')) continue;
-        entries.add((entity, (await entity.stat()).modified));
+      handle = await file.open();
+      final header = await handle.read(24);
+      if (header.length < 24) return null;
+      const ihdr = [0x49, 0x48, 0x44, 0x52]; // 'IHDR'
+      for (var index = 0; index < ihdr.length; index++) {
+        if (header[12 + index] != ihdr[index]) return null;
       }
-      if (entries.length <= _maxEntries) return;
-      entries.sort((a, b) => b.$2.compareTo(a.$2));
-      for (final (file, _) in entries.skip(_maxEntries)) {
-        try {
-          await file.delete();
-        } catch (_) {
-          // 单条删除失败忽略。
-        }
-      }
-    } catch (error) {
-      debugPrint('WallpaperBlurTexture: cache prune failed: $error');
+      final data = ByteData.sublistView(header);
+      return (data.getUint32(16), data.getUint32(20));
+    } catch (_) {
+      return null;
+    } finally {
+      try {
+        await handle?.close();
+      } catch (_) {}
     }
+  }
+}
+
+/// 缓存 manifest 的一条元数据。
+class _BlurCacheEntry {
+  _BlurCacheEntry({
+    required this.key,
+    required this.sourcePath,
+    required this.sourceMtimeMs,
+    required this.sourceSize,
+    required this.textureWidth,
+    required this.textureHeight,
+    required this.sigma,
+    required this.devicePixelRatio,
+    required this.bytes,
+    required this.lastUsedMs,
+    required this.createdAtMs,
+  });
+
+  final String key;
+  final String sourcePath;
+  final int sourceMtimeMs;
+  final int sourceSize;
+  final int textureWidth;
+  final int textureHeight;
+  final double sigma;
+  final double devicePixelRatio;
+  int bytes;
+  int lastUsedMs;
+  final int createdAtMs;
+
+  Map<String, Object?> toJson() => {
+    'sourcePath': sourcePath,
+    'sourceMtimeMs': sourceMtimeMs,
+    'sourceSize': sourceSize,
+    'textureW': textureWidth,
+    'textureH': textureHeight,
+    'sigma': sigma,
+    'dpr': devicePixelRatio,
+    'bytes': bytes,
+    'lastUsedMs': lastUsedMs,
+    'createdAtMs': createdAtMs,
+  };
+
+  /// 容错解析：任何字段缺失/类型不符都返回 null（该条目视为无效，随后会被清理）。
+  static _BlurCacheEntry? fromJson(String key, Object? value) {
+    if (value is! Map) return null;
+    final sourcePath = value['sourcePath'];
+    final sourceMtimeMs = value['sourceMtimeMs'];
+    final sourceSize = value['sourceSize'];
+    final textureWidth = value['textureW'];
+    final textureHeight = value['textureH'];
+    final sigma = value['sigma'];
+    final devicePixelRatio = value['dpr'];
+    final bytes = value['bytes'];
+    final lastUsedMs = value['lastUsedMs'];
+    final createdAtMs = value['createdAtMs'];
+    if (sourcePath is! String ||
+        sourceMtimeMs is! int ||
+        sourceSize is! int ||
+        textureWidth is! int ||
+        textureHeight is! int ||
+        sigma is! num ||
+        devicePixelRatio is! num ||
+        bytes is! int ||
+        lastUsedMs is! int ||
+        createdAtMs is! int) {
+      return null;
+    }
+    return _BlurCacheEntry(
+      key: key,
+      sourcePath: sourcePath,
+      sourceMtimeMs: sourceMtimeMs,
+      sourceSize: sourceSize,
+      textureWidth: textureWidth,
+      textureHeight: textureHeight,
+      sigma: sigma.toDouble(),
+      devicePixelRatio: devicePixelRatio.toDouble(),
+      bytes: bytes,
+      lastUsedMs: lastUsedMs,
+      createdAtMs: createdAtMs,
+    );
   }
 }
 
