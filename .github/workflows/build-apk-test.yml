@@ -36,12 +36,16 @@ jobs:
         run: |
           mkdir -p ~/.gradle/init.d
           cat > ~/.gradle/init.d/maven-mirror.gradle <<'EOF'
-          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def mirror = 'https://maven.aliyun.com/repository/public'
+          def pluginMirror = 'https://maven.aliyun.com/repository/gradle-plugin'
           def redirect = { RepositoryHandler repositories ->
               repositories.withType(MavenArtifactRepository).configureEach { repo ->
                   def host = repo.url?.host
                   if (host == 'repo.maven.apache.org' || host == 'repo1.maven.org') {
                       repo.url = mirror
+                  }
+                  if (host == 'plugins.gradle.org') {
+                      repo.url = pluginMirror
                   }
               }
           }
