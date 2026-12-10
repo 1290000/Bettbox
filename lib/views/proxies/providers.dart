@@ -223,13 +223,17 @@ class _ProvidersBodyState extends ConsumerState<ProvidersBody> {
             ];
 
             // 整个 provider 列表只用一层背景模糊（filter 数与条目数无关）。
-            // 列表项左右各缩进 16（卡片列 x=16..w-16），模糊区域同步内缩 16。
-            // 传入 controller → 模糊层按内容实际高度收敛，短列表下方留白清晰。
-            // 注意：各 section 之间夹着 ListHeader（不在卡片列里），
-            // 模糊层在内容高度范围内是整块连续的，因此 header 区域背后也会呈现磨砂底。
+            // insets：左右对齐卡片列(16)；上避开 SliverPadding(top 8+rise)，
+            // 下避开 SliverPadding(bottom 24+bottomPadding)。收敛后模糊只覆盖
+            // 卡片行区域（各 section 间 ListHeader 背后也在此范围内，属已知可接受）。
             return CardBlurViewport(
               controller: _scrollController,
-              padding: const EdgeInsets.symmetric(horizontal: 16),
+              padding: EdgeInsets.fromLTRB(
+                16,
+                8 + rise,
+                16,
+                24 + bottomPadding,
+              ),
               child: RouteScrollCacheBuilder(
                 builder: (_, cacheExtent) => CustomScrollView(
                   controller: _scrollController,

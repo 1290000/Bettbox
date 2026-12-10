@@ -435,7 +435,11 @@ class CardBlurViewport extends StatefulWidget {
   /// 模糊层圆角半径。
   final double radius;
 
-  /// 模糊区域相对内容区的外扩/收缩（只影响模糊层，不影响布局）。
+  /// 模糊矩形的 inset（top/left/right/bottom），只影响模糊层、不影响布局。
+  ///
+  /// 用于把模糊区对齐到「卡片行区域」：垂直方向用于避开列表 `SliverPadding`
+  /// 的上下留白（否则首/末卡片外会多出一圈模糊），水平方向用于对齐卡片列
+  /// （例如列表项左右各缩进 16）。收敛模式下会随滚动偏移平移并裁掉多余部分。
   final EdgeInsetsGeometry? padding;
 
   /// 关联列表的滚动控制器；提供后按内容实际高度收敛模糊层。
@@ -453,32 +457,48 @@ class _CardBlurViewportState extends State<CardBlurViewport> {
   double? _measuredExtent;
   bool _measureScheduled = false;
 
+  /// 缓存 [ui.ImageFilter]，避免每帧重建导致 backdrop 重新模糊。
+  ui.ImageFilter? _blurFilter;
+  double? _blurFilterSigma;
+
   /// 是否需要按内容高度收敛（否则保持铺满视口）。
   bool get _needsConverge =>
       widget.controller != null || widget.contentExtent != null;
 
+  /// 当前滚动偏移；模糊矩形随之平移，保证只覆盖卡片行区域。
+  double get _scrollOffset {
+    final controller = widget.controller;
+    if (controller != null && controller.hasClients) return controller.offset;
+    return 0.0;
+  }
+
   @override
   void initState() {
     super.initState();
-    widget.controller?.addListener(_handleMetricsChanged);
+    widget.controller?.addListener(_handleScrollOrMetrics);
   }
 
   @override
   void didUpdateWidget(CardBlurViewport oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller?.removeListener(_handleMetricsChanged);
-      widget.controller?.addListener(_handleMetricsChanged);
+      oldWidget.controller?.removeListener(_handleScrollOrMetrics);
+      widget.controller?.addListener(_handleScrollOrMetrics);
     }
   }
 
   @override
   void dispose() {
-    widget.controller?.removeListener(_handleMetricsChanged);
+    widget.controller?.removeListener(_handleScrollOrMetrics);
     super.dispose();
   }
 
-  void _handleMetricsChanged() => _scheduleMeasure();
+  /// 滚动或度量变化：模糊矩形随滚动偏移移动需重建；内容高度需重测。
+  void _handleScrollOrMetrics() {
+    if (!mounted || !_needsConverge) return;
+    if (widget.contentExtent == null) _scheduleMeasure();
+    setState(() {});
+  }
 
   /// 在布局后重测内容高度（避免在 build/layout 期间读渲染树）。
   void _scheduleMeasure() {
@@ -525,12 +545,33 @@ class _CardBlurViewportState extends State<CardBlurViewport> {
     return total;
   }
 
+  ui.ImageFilter _filterFor(double sigma) {
+    final cached = _blurFilter;
+    if (cached != null && _blurFilterSigma == sigma) return cached;
+    _blurFilterSigma = sigma;
+    return _blurFilter = ui.ImageFilter.blur(
+      sigmaX: sigma,
+      sigmaY: sigma,
+      tileMode: ui.TileMode.mirror,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final sigma = WallpaperScope.cardBlurSigmaOf(context);
     if (sigma <= 0) return widget.child;
+    final insets = (widget.padding ?? EdgeInsets.zero).resolve(
+      Directionality.of(context),
+    );
     if (!_needsConverge) {
-      return _buildStack(sigma, null, child: widget.child);
+      // 铺满视口（沿用旧行为），只按 inset 收缩矩形。
+      return _buildStack(
+        sigma: sigma,
+        insets: insets,
+        top: insets.top,
+        height: null,
+        child: widget.child,
+      );
     }
     // 每次 build 后补测一次（覆盖条目增减等未触发滚动度量的场景）。
     _scheduleMeasure();
@@ -538,18 +579,30 @@ class _CardBlurViewportState extends State<CardBlurViewport> {
       builder: (context, constraints) {
         final available = constraints.maxHeight;
         final contentHeight = widget.contentExtent ?? _measuredExtent;
-        // 首帧 fallback：内容高度未知时先铺满可用高度（而不是不画模糊），
-        // 这样绝不会出现「先清晰、post-frame 才出现模糊」的闪；测到内容高度后
-        // 再收敛到 min(available, contentHeight)（短列表可能多出一瞬模糊，
-        // 但不会先清晰）。
-        var blurHeight = available.isFinite ? available : 0.0;
-        if (contentHeight != null) {
-          blurHeight = math.max(0.0, contentHeight);
-          if (available.isFinite) blurHeight = math.min(blurHeight, available);
+        double top;
+        double height;
+        if (contentHeight == null) {
+          // 首帧：内容高度未知时先铺满可用高度（绝不「先清晰再模糊」），
+          // 测到内容高度后再收敛到卡片行区域。
+          top = 0.0;
+          height = available.isFinite ? available : 0.0;
+        } else {
+          // 模糊矩形对齐到「卡片行区域」：内容上下各有 SliverPadding，
+          // 且随滚动偏移（pixels）平移，超出卡片区域的部分被裁掉。
+          final contentTop = insets.top - _scrollOffset;
+          final contentBottom =
+              contentTop + math.max(0.0, contentHeight - insets.vertical);
+          final limit = available.isFinite ? available : double.infinity;
+          double clampAxis(double value) =>
+              limit.isFinite ? value.clamp(0.0, limit) : math.max(0.0, value);
+          top = clampAxis(contentTop);
+          height = math.max(0.0, clampAxis(contentBottom) - top);
         }
         return _buildStack(
-          sigma,
-          blurHeight,
+          sigma: sigma,
+          insets: insets,
+          top: top,
+          height: height,
           child: NotificationListener<ScrollMetricsNotification>(
             onNotification: (_) {
               _scheduleMeasure();
@@ -562,33 +615,38 @@ class _CardBlurViewportState extends State<CardBlurViewport> {
     );
   }
 
-  /// [height] 为 null 时模糊层铺满整个视口；否则顶部对齐、只覆盖 [height]。
-  Widget _buildStack(double sigma, double? height, {required Widget child}) {
-    final blurLayer = Padding(
-      padding: widget.padding ?? EdgeInsets.zero,
-      child: ClipRSuperellipse(
-        borderRadius: BorderRadius.circular(widget.radius),
-        child: BackdropFilter.grouped(
-          filter: ui.ImageFilter.blur(
-            sigmaX: sigma,
-            sigmaY: sigma,
-            tileMode: ui.TileMode.mirror,
-          ),
-          // 模糊层自身不需要内容，铺满被裁剪区域即可。
-          child: const SizedBox.expand(),
-        ),
+  /// [height] 为 null 时模糊层用 inset 铺满视口；否则顶部对齐、只覆盖 [height]。
+  Widget _buildStack({
+    required double sigma,
+    required EdgeInsets insets,
+    required double top,
+    required double? height,
+    required Widget child,
+  }) {
+    final blurLayer = ClipRSuperellipse(
+      borderRadius: BorderRadius.circular(widget.radius),
+      child: BackdropFilter.grouped(
+        filter: _filterFor(sigma),
+        // 模糊层自身不需要内容，铺满被裁剪区域即可。
+        child: const SizedBox.expand(),
       ),
     );
     return Stack(
       fit: StackFit.passthrough,
       children: [
         if (height == null)
-          Positioned.fill(child: IgnorePointer(child: blurLayer))
+          Positioned(
+            top: insets.top,
+            left: insets.left,
+            right: insets.right,
+            bottom: insets.bottom,
+            child: IgnorePointer(child: blurLayer),
+          )
         else if (height > 0)
           Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
+            top: top,
+            left: insets.left,
+            right: insets.right,
             height: height,
             child: IgnorePointer(child: blurLayer),
           ),

@@ -813,9 +813,16 @@ class _LogsConsoleState extends ConsumerState<LogsConsole> {
         ];
         // 日志列表只用一层背景模糊（filter 数与日志条数无关）。
         // 传入 controller → 模糊层按内容实际高度收敛，短日志列表下方留白清晰。
+        // insets：左右对齐卡片列(16)；上避开 SliverPadding(top 8)，下避开
+        // 末尾占位（非 debug 为 16 高的 SizedBox）。
         return CardBlurViewport(
           controller: _scrollController,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
+          padding: EdgeInsets.fromLTRB(
+            16,
+            8,
+            16,
+            level == LogLevel.debug ? 0 : 16,
+          ),
           child: Stack(
             children: [
               Directionality(
