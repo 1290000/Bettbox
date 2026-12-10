@@ -301,9 +301,11 @@ class CommonCard extends StatelessWidget {
 /// 分组容器等）复用，避免各页面各写一套 fill/border/blur 造成观感不一致：
 /// * 底色默认为 [ColorScheme.cardColor]，壁纸下其 alpha 由
 ///   [WallpaperScope.translucencyOf] 决定；无壁纸时保持完全不透明。
-/// * 壁纸下绘制 [WallpaperScope.borderSideOf] 高光边框（可用 [border] 关闭）。
+/// * 边框：壁纸下用 [WallpaperScope.borderSideOf] 高光边框；无壁纸时用
+///   `outlineVariant`（亮 0.45 / 暗 0.25），即两种情况下都保留边框。
 /// * 壁纸下按 [WallpaperScope.cardBlurSigmaOf] 做 compositor 级实时背景模糊，
-///   其 filter 参数与 [CommonCard] 完全一致，引擎会合并为单次背景捕获/模糊。
+///   其 filter 参数与 [CommonCard] 完全一致，引擎会合并为单次背景捕获/模糊；
+///   底色与边框画在 filter 内层（模糊之上）。
 class CardSurface extends StatelessWidget {
   const CardSurface({
     super.key,
@@ -327,7 +329,8 @@ class CardSurface extends StatelessWidget {
   /// 底色，默认为 [ColorScheme.cardColor]。
   final Color? color;
 
-  /// 是否绘制壁纸边框（仅在壁纸下可见）。
+  /// 是否绘制边框（壁纸下为 [WallpaperScope.borderSideOf]，无壁纸为
+  /// `outlineVariant`）。
   final bool border;
 
   /// 是否启用实时背景模糊（仅在壁纸下生效）。
@@ -342,12 +345,39 @@ class CardSurface extends StatelessWidget {
     final backgroundColor = translucency == null
         ? baseColor
         : baseColor.withValues(alpha: translucency);
+    var side = BorderSide.none;
+    if (border) {
+      if (translucency != null) {
+        // 壁纸下走与 CommonCard 一致的统一高光边框。
+        side = WallpaperScope.borderSideOf(colorScheme);
+      } else {
+        // 无壁纸时保留常规边框（与 CommonCard 常规态同色同透明度）。
+        side = BorderSide(
+          color: colorScheme.outlineVariant.withValues(
+            alpha: colorScheme.brightness == Brightness.light ? 0.45 : 0.25,
+          ),
+          strokeAlign: BorderSide.strokeAlignInside,
+        );
+      }
+    }
 
-    Widget content = Padding(padding: padding ?? EdgeInsets.zero, child: child);
+    // 底色/边框必须画在 filter 内层（即模糊之上），与 CommonCard 的层叠一致：
+    // filter 在底层模糊壁纸，DecoratedBox 再叠底色与边框。若反过来（DecoratedBox
+    // 包住 filter），底色的 alpha 会先压到 backdrop 上、边框也会被模糊走样。
+    Widget surface = DecoratedBox(
+      decoration: ShapeDecoration(
+        color: backgroundColor,
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(radius),
+          side: side,
+        ),
+      ),
+      child: Padding(padding: padding ?? EdgeInsets.zero, child: child),
+    );
 
     if (sigma > 0) {
       // clip 到卡片圆角，保证模糊不会溢出到卡片之外的留白/沟槽。
-      content = ClipRSuperellipse(
+      surface = ClipRSuperellipse(
         borderRadius: BorderRadius.circular(radius),
         child: BackdropFilter.grouped(
           filter: ui.ImageFilter.blur(
@@ -355,23 +385,12 @@ class CardSurface extends StatelessWidget {
             sigmaY: sigma,
             tileMode: ui.TileMode.mirror,
           ),
-          child: content,
+          child: surface,
         ),
       );
     }
 
-    return DecoratedBox(
-      decoration: ShapeDecoration(
-        color: backgroundColor,
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(radius),
-          side: (border && translucency != null)
-              ? WallpaperScope.borderSideOf(colorScheme)
-              : BorderSide.none,
-        ),
-      ),
-      child: content,
-    );
+    return surface;
   }
 }
 
