@@ -1116,21 +1116,27 @@ void _handleBlurPatchFrame(Duration timeStamp) {
 
 /// 把 [texture] 中与自身全局位置对应的区域 1:1 画在自己的圆角区域下。
 ///
-/// 坐标换算与 [RenderWallpaperPatch] 完全一致：
-/// `origin = localToGlobal(Offset.zero, ancestor: backdrop)`，本组件在 backdrop
-/// 坐标系里的矩形 = `(offset - origin) & size`；把纹理覆盖区 [covered] 也平移到
-/// 画布坐标系后两者求交，交集 * [scale] 即纹理像素坐标（1:1，不缩放不拉伸）。
+/// 坐标换算与 [RenderWallpaperPatch] 同源，但更严格：**两个角点**都过
+/// `localToGlobal(ancestor: backdrop)` 换算到 backdrop 坐标系，因此祖先链上的
+/// `Transform` 矩阵（回弹拉伸的 `scaleY`、翻页的平移）全部被算进几何里：
+/// * 纯平移（滚动/翻页）→ 与 `RenderWallpaperPatch` 的 `(offset - origin)` 等价；
+/// * 带缩放（`_TransformStretchIndicator` 的 `Matrix4.diagonal3Values(1, 1+s, 1)`）
+///   → 拿到的是屏幕上被拉长的矩形，采样区域随之变大，而绘制目标仍是**局部**
+///   矩形（随后由祖先 Transform 拉伸），两者 1:1 抵消：模糊不消失、不被二次
+///   拉伸或拖动，始终贴住固定壁纸。
 ///
-/// 另外用每帧的 `localToGlobal` 变化检测「本组件被移动但没有被重绘」（典型场景：
-/// 列表项是 RepaintBoundary，滚动/翻页时只平移图层不重绘），此时主动
-/// `markNeedsPaint()`，保证模糊切片始终跟随卡片在壁纸上的真实位置。
+/// 另用每帧的 `localToGlobal` 几何变化检测「被移动/被拉伸但没有重绘」（典型场景：
+/// 列表项是 RepaintBoundary，滚动/拉伸时只改图层不重绘），此时主动
+/// `markNeedsPaint()`，保证切片始终跟随卡片在壁纸上的真实几何。
 class RenderWallpaperBlurPatch extends RenderProxyBox {
   ui.Image? _texture;
   Rect _covered = Rect.zero;
   double _scale = 0;
   ValueGetter<RenderBox?>? _box;
   double _radius = 0;
-  Offset? _paintedOrigin;
+
+  /// 上次绘制时本组件在 **backdrop 坐标系** 里的真实几何（含祖先 Transform）。
+  Rect? _paintedGeometry;
 
   set texture(ui.Image? value) {
     if (identical(_texture, value)) return;
@@ -1177,18 +1183,36 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
   @override
   void detach() {
     _activeBlurPatches.remove(this);
-    _paintedOrigin = null;
+    _paintedGeometry = null;
     super.detach();
   }
 
-  /// 仅在有帧时执行：位置变了才要求重绘，不会自激出空帧。
+  /// 本组件在 backdrop 坐标系里的真实矩形：**两个角点**都过
+  /// `localToGlobal(ancestor: backdrop)`，因此祖先链上的
+  /// `Transform`（例如回弹拉伸的 `scaleY` 矩阵）会被算进来 —— 拉伸时拿到的是
+  /// 「屏幕上被拉长的卡片」而不是未变换的布局矩形。
+  Rect _backdropGeometry(RenderBox backdrop) {
+    final topLeft = localToGlobal(Offset.zero, ancestor: backdrop);
+    final bottomRight = localToGlobal(
+      Offset(size.width, size.height),
+      ancestor: backdrop,
+    );
+    return Rect.fromLTRB(
+      math.min(topLeft.dx, bottomRight.dx),
+      math.min(topLeft.dy, bottomRight.dy),
+      math.max(topLeft.dx, bottomRight.dx),
+      math.max(topLeft.dy, bottomRight.dy),
+    );
+  }
+
+  /// 仅在有帧时执行：几何（位置**或**拉伸比例）变了才要求重绘，不会自激出空帧。
   void _checkMoved() {
     if (!attached || !hasSize) return;
     final backdrop = _box?.call();
-    if (backdrop == null || !backdrop.hasSize) return;
-    if (localToGlobal(Offset.zero, ancestor: backdrop) == _paintedOrigin) {
-      return;
-    }
+    // 帧回调可能在页面切换的中途执行：backdrop 已 detach 时直接跳过。
+    if (backdrop == null || !backdrop.attached || !backdrop.hasSize) return;
+    final geometry = _backdropGeometry(backdrop);
+    if (geometry.isEmpty || geometry == _paintedGeometry) return;
     markNeedsPaint();
   }
 
@@ -1204,13 +1228,10 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
     final scale = _scale;
     if (texture == null || backdrop == null || !backdrop.hasSize) return;
     if (scale <= 0 || size.isEmpty) return;
-    final origin = localToGlobal(Offset.zero, ancestor: backdrop);
-    _paintedOrigin = origin;
-    // 画布坐标系 = backdrop 坐标系平移 (offset - origin)。
-    final shift = offset - origin;
-    final patchRect = shift & size;
-    final coveredRect = _covered.shift(shift);
-    final visible = patchRect.intersect(coveredRect);
+    final cardRect = _backdropGeometry(backdrop);
+    _paintedGeometry = cardRect;
+    if (cardRect.isEmpty) return;
+    final visible = cardRect.intersect(_covered);
     if (visible.isEmpty) return;
     final textureRect = Rect.fromLTWH(
       0,
@@ -1218,28 +1239,40 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
       texture.width.toDouble(),
       texture.height.toDouble(),
     );
+    // 采样区域：可见部分（backdrop 坐标系）换算成纹理像素。
+    var sampled = visible;
     var source = Rect.fromLTRB(
-      (visible.left - coveredRect.left) * scale,
-      (visible.top - coveredRect.top) * scale,
-      (visible.right - coveredRect.left) * scale,
-      (visible.bottom - coveredRect.top) * scale,
+      (sampled.left - _covered.left) * scale,
+      (sampled.top - _covered.top) * scale,
+      (sampled.right - _covered.left) * scale,
+      (sampled.bottom - _covered.top) * scale,
     );
-    var target = visible;
     if (source.left < textureRect.left ||
         source.top < textureRect.top ||
         source.right > textureRect.right ||
         source.bottom > textureRect.bottom) {
-      // 只可能出现在纹理边缘的浮点误差上：同步收缩 src/dst 保持 1:1 对齐。
+      // 只可能出现在纹理边缘的浮点误差上：同步收缩 src/sampled 保持 1:1 对齐。
       final clipped = source.intersect(textureRect);
       if (clipped.isEmpty) return;
-      target = Rect.fromLTRB(
-        target.left + (clipped.left - source.left) / scale,
-        target.top + (clipped.top - source.top) / scale,
-        target.right - (source.right - clipped.right) / scale,
-        target.bottom - (source.bottom - clipped.bottom) / scale,
-      );
       source = clipped;
+      sampled = Rect.fromLTRB(
+        _covered.left + clipped.left / scale,
+        _covered.top + clipped.top / scale,
+        _covered.left + clipped.right / scale,
+        _covered.top + clipped.bottom / scale,
+      );
     }
+    // 画布此时处于**局部**（未含祖先 Transform）坐标系；把 sampled 在卡片矩形里
+    // 的相对位置映射回局部矩形，祖先 Transform 之后再把它拉成 cardRect，
+    // 于是「采样的壁纸区域」与「最终渲染出的卡片几何」严格 1:1 对齐：
+    // 拉伸时模糊既不会消失，也不会被二次拉伸/位移。
+    final target = Rect.fromLTRB(
+      offset.dx + (sampled.left - cardRect.left) / cardRect.width * size.width,
+      offset.dy + (sampled.top - cardRect.top) / cardRect.height * size.height,
+      offset.dx + (sampled.right - cardRect.left) / cardRect.width * size.width,
+      offset.dy +
+          (sampled.bottom - cardRect.top) / cardRect.height * size.height,
+    );
     canvas
       ..save()
       ..clipRSuperellipse(
