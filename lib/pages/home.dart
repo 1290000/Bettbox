@@ -459,8 +459,9 @@ class _HomePageView extends ConsumerStatefulWidget {
 class _HomePageViewState extends ConsumerState<_HomePageView> {
   late PageController _pageController;
   late final ProviderSubscription<PageLabel> _pageLabelSubscription;
-  List<int>? _order;
-  int _slide = 0;
+
+  /// 手机端是否使用 `IndexedStack` 常驻挂载全部 tab 页（见 [build]）。
+  bool get _useIndexedStack => ref.read(isMobileViewProvider);
 
   @override
   void initState() {
@@ -491,8 +492,7 @@ class _HomePageViewState extends ConsumerState<_HomePageView> {
       [for (final item in oldWidget.navigationItems) item.label],
       [for (final item in widget.navigationItems) item.label],
     )) {
-      _order = null;
-      _toPage(ref.read(currentPageLabelProvider), false);
+      _toPage(ref.read(currentPageLabelProvider));
     }
   }
 
@@ -503,45 +503,22 @@ class _HomePageViewState extends ConsumerState<_HomePageView> {
     return widget.navigationItems.indexWhere((item) => item.label == label);
   }
 
-  Future<void> _toPage(PageLabel pageLabel, [bool animate = true]) async {
+  Future<void> _toPage(PageLabel pageLabel) async {
     FrameProbe.mark('tab:${pageLabel.name}');
     final index = _indexOf(pageLabel);
     if (index == -1) return;
     if (!globalState.isAndroidTV) {
       FocusManager.instance.primaryFocus?.unfocus();
     }
-    if (!_pageController.hasClients) return;
-    final slide = ++_slide;
-    final page = _pageController.page?.round() ?? index;
-    final current = _order?[page] ?? page;
-    if (_order != null) {
-      setState(() => _order = null);
-      _pageController.jumpToPage(current);
-    }
-    if (!animate ||
-        !ref.read(isMobileViewProvider) ||
-        !ref.read(appSettingProvider).enableNavBarHapticFeedback ||
-        context.reduceMotion) {
-      _pageController.jumpToPage(index);
+    if (_useIndexedStack) {
+      // 手机端走 IndexedStack：页面索引完全由 currentPageLabelProvider 驱动，
+      // 切页是「瞬时切 index」（[build] 里 watch 到即重建），不需要也没有
+      // PageController 过渡动画，因此这里只做埋点与焦点收尾。
       return;
     }
-    if ((index - current).abs() > 1) {
-      final adjacent = index > current ? index - 1 : index + 1;
-      setState(() {
-        _order = List.generate(widget.navigationItems.length, (item) => item)
-          ..[adjacent] = current
-          ..[current] = adjacent;
-      });
-      _pageController.jumpToPage(adjacent);
-    }
-    await _pageController.animateToPage(
-      index,
-      duration: kTabScrollDuration,
-      curve: Curves.easeOut,
-    );
-    if (mounted && slide == _slide && _order != null) {
-      setState(() => _order = null);
-    }
+    // 桌面端：PageView 不能靠状态驱动滚动，仍需把控制器挪到目标页。
+    if (!_pageController.hasClients) return;
+    _pageController.jumpToPage(index);
   }
 
   @override
@@ -553,9 +530,30 @@ class _HomePageViewState extends ConsumerState<_HomePageView> {
 
   @override
   Widget build(BuildContext context) {
-    final index = _pageIndex < 0 ? 0 : _pageIndex;
+    final pageIndex = _indexOf(ref.watch(currentPageLabelProvider));
+    final index = pageIndex < 0 ? 0 : pageIndex;
+    if (_useIndexedStack) {
+      // 手机端：一次性构建全部 tab 页并常驻挂载（IndexedStack 只绘制当前页）。
+      //
+      // 之前用 PageView.builder 懒加载，切到某个 tab 时才 build/layout/paint 该页：
+      // 页内 CommonCard 的 BackdropFilter.grouped 图层在「切页那一帧」才第一次
+      // 进入场景，此时该页的模糊层/几何/背景捕获都还是首帧状态 → 先清晰（或空白）
+      // 一帧才出现模糊。改为 IndexedStack 后所有页面在启动时就完成 build+layout
+      // 并保持挂载，任何页面被切到的那一帧都不是它的「首帧」，模糊首帧即生效。
+      //
+      // 非活动页由 IndexedStack 自身跳过绘制/命中/语义；这里保留每页的
+      // PageActivityScope / TickerMode / ExcludeFocus / KeepScope 语义不变。
+      return IndexedStack(
+        index: index,
+        sizing: StackFit.expand,
+        children: [
+          for (var i = 0; i < widget.navigationItems.length; i++)
+            widget.pageBuilder(context, i),
+        ],
+      );
+    }
+    // 桌面端保持原有 PageView 行为。
     if (!_pageController.hasClients && _pageController.initialPage != index) {
-      _order = null;
       _pageController.dispose();
       _pageController = PageController(initialPage: index, keepPage: false);
     }
@@ -565,15 +563,8 @@ class _HomePageViewState extends ConsumerState<_HomePageView> {
       scrollBehavior: ScrollConfiguration.of(context)
           .copyWith(scrollbars: false),
       itemCount: widget.navigationItems.length,
-      findChildIndexCallback: (key) {
-        if (key is! ValueKey<PageLabel>) return null;
-        final index = widget.navigationItems.indexWhere(
-          (item) => item.label == key.value,
-        );
-        return index == -1 ? null : _order?.indexOf(index) ?? index;
-      },
       itemBuilder: (context, index) {
-        final page = widget.pageBuilder(context, _order?[index] ?? index);
+        final page = widget.pageBuilder(context, index);
         return SlideSnapshot(
           key: page.key,
           controller: _pageController,
