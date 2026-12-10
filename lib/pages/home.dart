@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/models/models.dart';
@@ -11,16 +13,37 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 typedef OnSelected = void Function(int index);
 
-class HomePage extends StatefulWidget {
+class HomePage extends ConsumerStatefulWidget {
   const HomePage({super.key});
 
   @override
-  State<HomePage> createState() => _HomePageState();
+  ConsumerState<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends ConsumerState<HomePage> {
   final Map<int, FocusNode> _navFocusNodes = {};
   int _currentNavIndex = 0;
+
+  /// 手机端 tab 页的有界 LRU 缓存（最近访问的页面，容量见 [_recentPagesCapacity]）。
+  ///
+  /// 之前 `keep:false` 让离屏页立即销毁，切回去要整套 rebuild+layout 重页 → 卡顿。
+  /// 这里只保留「当前 + 最近 3 个」共 4 页常驻（keepAlive），常见 4 个主 tab 来回
+  /// 切换时命中缓存、无需重建；冷页仍按需构建；内存上限 4 页（不是全 tab 常驻）。
+  static const int _recentPagesCapacity = 4;
+  final LinkedHashSet<PageLabel> _recentPages = LinkedHashSet<PageLabel>();
+
+  /// 把当前显示的 tab（经 `shownPageLabelOf` 归一化到导航项）记为最近使用。
+  void _touchRecentPage() {
+    final items = ref.read(currentNavigationItemsStateProvider).value;
+    final label = shownPageLabelOf(ref.read(currentPageLabelProvider), items);
+    if (_recentPages.isNotEmpty && _recentPages.last == label) return;
+    _recentPages
+      ..remove(label)
+      ..add(label);
+    while (_recentPages.length > _recentPagesCapacity) {
+      _recentPages.remove(_recentPages.first);
+    }
+  }
 
   FocusNode _getNavFocusNode(int index) {
     return _navFocusNodes.putIfAbsent(index, () => FocusNode());
@@ -48,6 +71,12 @@ class _HomePageState extends State<HomePage> {
     if (globalState.isAndroidTV) {
       _requestNavFocus(0);
     }
+    // 初始化 LRU：先把当前页记入；之后每次切页更新「当前 + 最近 3 个」。
+    _touchRecentPage();
+    ref.listenManual(currentPageLabelProvider, (prev, next) {
+      if (prev == next) return;
+      setState(_touchRecentPage);
+    });
   }
 
   @override
@@ -205,14 +234,14 @@ class _HomePageState extends State<HomePage> {
                   key: ValueKey(navigationItem.label),
                   item: navigationItem,
                   isMobile: isMobile,
-                  // 仅手机端严格控内存：不 keep 任何 tab，常驻范围收敛为 PageView 的
-                  // allowImplicitScrolling（当前 ±1 屏，最多 3 页），离屏即销毁；
-                  // 副作用是离屏后滚动位置/局部状态重置（后续可用 PageStorageKey 补）。
+                  // 手机端：有界 LRU 缓存（当前 + 最近 3 个，共 4 页常驻），
+                  // 常见主 tab 来回切换命中缓存不重建 → 顺滑；冷页仍按需构建；
+                  // 内存上限 4 页（不是全 tab 常驻）。
                   // 桌面端 / Android TV 维持原有 keep 语义（navigationItem.keep）。
                   // 注意 isMobileViewProvider 在 AndroidTV 上也返回 true，
-                  // 所以这里额外排除 isAndroidTV，避免 TV 被误判成手机而丢 keep。
+                  // 所以这里额外排除 isAndroidTV，避免 TV 被误判成手机。
                   keep: (isMobile && !globalState.isAndroidTV)
-                      ? false
+                      ? _recentPages.contains(navigationItem.label)
                       : navigationItem.keep,
                 );
               },
