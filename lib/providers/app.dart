@@ -773,12 +773,13 @@ class Wallpaper extends _$Wallpaper {
       scale: reduced ? _reducedScale : 1,
     );
     final isChanged = spec != _spec;
-    if (isChanged) {
-      _replace(spec, await _prepare(spec));
-      // 壁纸文件指纹（绝对路径 + modified + size）：预模糊纹理磁盘缓存的源标识，
-      // 换图或重新保存同一路径的文件都会让它变化，并让旧缓存条目被自动清理。
-      _sourceInfo = await _sourceInfoOf(spec.path);
-    }
+    if (isChanged) _replace(spec, await _prepare(spec));
+    // 每次 layout 前都重新 stat 取壁纸文件指纹（路径 + modified + size）：
+    // 同一路径的文件被覆盖、但 spec 没变（spec 只含 path/bounds/blur/saturation/crop/focus）
+    // 时，也要让 `cacheKey` 失效，避免命中旧纹理。stat 只是 1 次系统调用，
+    // 相对 layoutWallpaper 的逐像素采样本就可忽略。
+    // 读不到 stat 时退回 `(path, 0, 0)`（清理侧只校验文件存在）。
+    _sourceInfo = await _sourceInfoOf(spec.path);
     final picture = _picture;
     state = picture == null
         ? null
