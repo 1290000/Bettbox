@@ -59,8 +59,13 @@ jobs:
         shell: bash
         run: |
           NDK_VERSION="28.2.13676358"
-          yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" >/dev/null 2>&1 || true
-          echo "ANDROID_NDK=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          SDKMANAGER="${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          NDK_DIR="${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}"
+          if [ ! -d "${NDK_DIR}/toolchains/llvm/prebuilt" ]; then
+            yes | "${SDKMANAGER}" --install "ndk;${NDK_VERSION}"
+          fi
+          test -d "${NDK_DIR}/toolchains/llvm/prebuilt"
+          echo "ANDROID_NDK=${NDK_DIR}" >> "$GITHUB_ENV"
 
       - name: Setup Golang
         uses: actions/setup-go@v5
