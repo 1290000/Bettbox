@@ -643,6 +643,10 @@ class WallpaperBlurTexture extends ChangeNotifier {
   /// sigma/尺寸连续变化（拖动滑块、拖动窗口）时的去抖窗口。
   static const Duration debounce = Duration(milliseconds: 120);
 
+  /// 冷启动延后生成时长：首帧画完后至少等这么久再生成纹理，
+  /// 避免启动阶段与首屏/引擎初始化抢光栅线程与显存。
+  static const Duration startupDelay = Duration(milliseconds: 300);
+
   ui.Image? _image;
   Rect _backdropRect = Rect.zero;
   double _scale = 0;
@@ -654,6 +658,9 @@ class WallpaperBlurTexture extends ChangeNotifier {
   /// 生成任务的单调票号，用于丢弃过期的异步结果。
   int _ticket = 0;
   Timer? _timer;
+
+  /// 冷启动的 post-frame 阶段是否已排队（防止重复排队）。
+  bool _startupPending = false;
   bool _disposed = false;
 
   /// 已生成/待生成请求的快照。
@@ -720,6 +727,7 @@ class WallpaperBlurTexture extends ChangeNotifier {
     if (_demand == 0) {
       _timer?.cancel();
       _timer = null;
+      _startupPending = false;
     }
   }
 
@@ -777,6 +785,7 @@ class WallpaperBlurTexture extends ChangeNotifier {
     _dirty = false;
     _timer?.cancel();
     _timer = null;
+    _startupPending = false;
     _ticket++;
     _retire(source);
     _retire(image);
@@ -785,12 +794,37 @@ class WallpaperBlurTexture extends ChangeNotifier {
   void _schedule() {
     if (_disposed || _demand <= 0 || !_dirty || _source == null) return;
     if (_requestedSigma <= 0 || _requestedScale <= 0) return;
-    _timer?.cancel();
-    // 冷启动立刻生成（不在首屏多等一个去抖窗口），热更新才走去抖。
-    final delay = _image == null ? Duration.zero : debounce;
-    _timer = Timer(delay, () {
-      _timer = null;
-      unawaited(_generate());
+    if (_image != null) {
+      // 热更新（换壁纸 / 改 sigma / 尺寸变化）：120ms 去抖即可。
+      _timer?.cancel();
+      _timer = Timer(debounce, () {
+        _timer = null;
+        unawaited(_generate());
+      });
+      return;
+    }
+    _scheduleStartup();
+  }
+
+  /// **冷启动延后生成**：首帧只负责把 UI 搭起来，纹理推迟到「首帧画完 + startupDelay」，
+  /// 避免 `saveLayer + toImage` 在启动阶段与首屏/引擎初始化抢光栅线程与显存。
+  /// 期间消费者拿到的 `texture == null`，patch 用实时 `BackdropFilter.grouped` 兜底，
+  /// 纹理就绪后再 120ms 交叉淡入（见 `_WallpaperBlurLayer`）。
+  void _scheduleStartup() {
+    if (_startupPending || _timer != null) return;
+    _startupPending = true;
+    // 先等本帧（首帧）画完，再开始计时，保证延迟不是从 build 时刻算起。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_disposed || !_startupPending) {
+        _startupPending = false;
+        return;
+      }
+      _timer = Timer(startupDelay, () {
+        _timer = null;
+        _startupPending = false;
+        if (_disposed || _demand <= 0 || !_dirty) return;
+        unawaited(_generate());
+      });
     });
   }
 
@@ -915,6 +949,7 @@ class WallpaperBlurTexture extends ChangeNotifier {
     _disposed = true;
     _timer?.cancel();
     _timer = null;
+    _startupPending = false;
     final images = <ui.Image>[..._retired, ?_image, ?_source];
     _retired.clear();
     _image = null;
@@ -1018,13 +1053,13 @@ class WallpaperBlurPatch extends StatefulWidget {
 
 class _WallpaperBlurPatchState extends State<WallpaperBlurPatch> {
   WallpaperBlurTexture? _source;
-  ScrollPosition? _scrollPosition;
+  List<ScrollPosition> _positions = const <ScrollPosition>[];
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _bind(WallpaperBlurScope.of(context)?.source);
-    _scrollPosition = _resolveScrollPosition();
+    _positions = _resolveScrollPositions();
   }
 
   void _bind(WallpaperBlurTexture? next) {
@@ -1034,13 +1069,37 @@ class _WallpaperBlurPatchState extends State<WallpaperBlurPatch> {
     next?.retain();
   }
 
-  /// 取最近的 [Scrollable] 的滚动位置，用于「只在滚动/翻页/回弹活跃时检查几何」。
+  /// 收集**所有**祖先 [Scrollable] 的 [ScrollPosition]（内层列表 + 外层
+  /// `PageView` / `TabBarView` …），用于「只在滚动/翻页/回弹活跃时检查几何」。
   ///
-  /// 拿不到（不在滚动容器里 / position 尚未创建）时返回 null → 渲染对象退化为
-  /// 每帧检查（保守但正确）。
-  ScrollPosition? _resolveScrollPosition() {
-    final scrollable = Scrollable.maybeOf(context);
-    if (scrollable == null) return null;
+  /// 只监听最近的 `Scrollable.maybeOf(context)` 是不够的：tab 切页是**外层
+  /// PageView** 在滚，此刻内层列表 Position 是 idle 的，于是切片在卡片随 PageView
+  /// 平移时被冻结在旧位置。这里沿 element 树向上把所有 [ScrollableState] 都收进来，
+  /// 任一 `isScrolling` 都会让渲染对象恢复每帧检查。
+  ///
+  /// 一个都拿不到（不在滚动容器里，例如 `CardBlurViewport` 的容器级模糊层是
+  /// ListView 的兄弟）时返回空列表 → 渲染对象退化为每帧检查（保守但正确）。
+  List<ScrollPosition> _resolveScrollPositions() {
+    // 先取最近的一个：借它登记对 `_ScrollableScope` 的依赖（就近的滚动容器
+    // 变化时能触发 didChangeDependencies 重新收集）。
+    Scrollable.maybeOf(context);
+    final positions = <ScrollPosition>[];
+    context.visitAncestorElements((element) {
+      final state = element is StatefulElement ? element.state : null;
+      if (state is ScrollableState) {
+        final position = _positionOf(state);
+        if (position != null && !positions.contains(position)) {
+          positions.add(position);
+        }
+      }
+      // 继续向上：外层 PageView / TabBarView 也要收进来。
+      return true;
+    });
+    return positions;
+  }
+
+  /// [ScrollableState.position] 在极早期（position 尚未创建）会抛 TypeError。
+  static ScrollPosition? _positionOf(ScrollableState scrollable) {
     try {
       return scrollable.position;
     } on TypeError {
@@ -1099,7 +1158,7 @@ class _WallpaperBlurPatchState extends State<WallpaperBlurPatch> {
       scale: scope.scale,
       box: scope.box,
       radius: widget.radius,
-      scrollPosition: _scrollPosition,
+      scrollPositions: _positions,
       child: child,
     );
   }
@@ -1118,7 +1177,7 @@ class _WallpaperBlurLayer extends StatefulWidget {
   final double scale;
   final ValueGetter<RenderBox?> box;
   final double radius;
-  final ScrollPosition? scrollPosition;
+  final List<ScrollPosition> scrollPositions;
   final Widget child;
 
   const _WallpaperBlurLayer({
@@ -1128,7 +1187,7 @@ class _WallpaperBlurLayer extends StatefulWidget {
     required this.scale,
     required this.box,
     required this.radius,
-    required this.scrollPosition,
+    required this.scrollPositions,
     required this.child,
   });
 
@@ -1194,7 +1253,7 @@ class _WallpaperBlurLayerState extends State<_WallpaperBlurLayer>
           scale: widget.scale,
           box: widget.box,
           radius: widget.radius,
-          scrollPosition: widget.scrollPosition,
+          scrollPositions: widget.scrollPositions,
           child: widget.child,
         ),
       ],
@@ -1209,7 +1268,7 @@ class _WallpaperBlurTexturePatch extends SingleChildRenderObjectWidget {
   final double scale;
   final ValueGetter<RenderBox?> box;
   final double radius;
-  final ScrollPosition? scrollPosition;
+  final List<ScrollPosition> scrollPositions;
 
   const _WallpaperBlurTexturePatch({
     required this.texture,
@@ -1218,7 +1277,7 @@ class _WallpaperBlurTexturePatch extends SingleChildRenderObjectWidget {
     required this.scale,
     required this.box,
     required this.radius,
-    required this.scrollPosition,
+    required this.scrollPositions,
     super.child,
   });
 
@@ -1231,7 +1290,7 @@ class _WallpaperBlurTexturePatch extends SingleChildRenderObjectWidget {
       ..scale = scale
       ..box = box
       ..radius = radius
-      ..scrollPosition = scrollPosition;
+      ..scrollPositions = scrollPositions;
   }
 
   @override
@@ -1246,7 +1305,7 @@ class _WallpaperBlurTexturePatch extends SingleChildRenderObjectWidget {
       ..scale = scale
       ..box = box
       ..radius = radius
-      ..scrollPosition = scrollPosition;
+      ..scrollPositions = scrollPositions;
   }
 }
 
@@ -1286,7 +1345,9 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
   double _scale = 0;
   ValueGetter<RenderBox?>? _box;
   double _radius = 0;
-  ScrollPosition? _scrollPosition;
+
+  /// 所有祖先滚动容器的 Position（内层列表 + 外层 PageView / TabBarView …）。
+  List<ScrollPosition> _scrollPositions = const <ScrollPosition>[];
 
   /// 「只在滚动/翻页/回弹活跃时才每帧检查几何」：位置为 null（不在滚动容器里）
   /// 时保持每帧检查（保守），拿到 [ScrollPosition] 时由 `isScrollingNotifier` 驱动。
@@ -1362,22 +1423,45 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
     markNeedsPaint();
   }
 
-  set scrollPosition(ScrollPosition? value) {
-    if (identical(_scrollPosition, value)) return;
-    _scrollPosition?.isScrollingNotifier.removeListener(_handleScrollActivity);
-    _scrollPosition = value;
-    final position = value;
-    if (position == null) {
-      _trackMotion = true;
-    } else {
-      position.isScrollingNotifier.addListener(_handleScrollActivity);
-      // 绑定瞬间只镜像当前滚动状态，**不开宽限窗口**：打开一个含大量
-      // CommonCard 的页面时所有 patch 会同时绑定，若一律开 600ms 窗口，就会在
-      // 「页面打开」的转场帧里产生 N 次几何检查的突发（压测时也更容易看出来）。
-      // 万一绑定那一刻正处于回弹收尾，由 1/10 心跳兜底（最坏 ~10 帧后自愈）。
-      _trackMotion = position.isScrollingNotifier.value;
+  /// 监听**所有**祖先滚动位置（内层列表 + 外层 PageView / TabBarView …）。
+  ///
+  /// 任一 `isScrolling` → 每帧检查；全部 idle → 开 [_motionGrace] 宽限窗口
+  /// （覆盖 Android overscroll 的 spring-back 收尾）。列表为空（不在任何滚动
+  /// 容器里，如 `CardBlurViewport` 的容器级模糊层）→ 保守地每帧检查。
+  set scrollPositions(List<ScrollPosition> value) {
+    if (_sameScrollPositions(_scrollPositions, value)) return;
+    for (final position in _scrollPositions) {
+      position.isScrollingNotifier.removeListener(_handleScrollActivity);
     }
+    _scrollPositions = List<ScrollPosition>.of(value);
+    for (final position in _scrollPositions) {
+      position.isScrollingNotifier.addListener(_handleScrollActivity);
+    }
+    // 绑定瞬间只镜像当前状态，**不开宽限窗口**：打开含大量 CommonCard 的页面时
+    // 所有 patch 会同时绑定，若一律开 600ms 窗口就会在转场帧上产生 N 次几何
+    // 检查的突发。万一绑定那一刻正处于回弹收尾，由 1/10 心跳兜底（~10 帧自愈）。
+    _trackMotion = _isAnyScrolling();
     markNeedsPaint();
+  }
+
+  static bool _sameScrollPositions(
+    List<ScrollPosition> a,
+    List<ScrollPosition> b,
+  ) {
+    if (a.length != b.length) return false;
+    for (var index = 0; index < a.length; index++) {
+      if (!identical(a[index], b[index])) return false;
+    }
+    return true;
+  }
+
+  /// 当前是否有任一祖先滚动容器正在滚动（含 PageView/TabBarView 横滑）。
+  bool _isAnyScrolling() {
+    if (_scrollPositions.isEmpty) return true;
+    for (final position in _scrollPositions) {
+      if (position.isScrollingNotifier.value) return true;
+    }
+    return false;
   }
 
   /// 开一段「回弹收尾」宽限窗口：滚动停止后继续每帧检查几何一段时间。
@@ -1387,13 +1471,16 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
     _graceLimitMs = now + _motionGraceLimit.inMilliseconds;
   }
 
-  /// 滚动/翻页/回弹开始 → 恢复每帧几何检查；结束 → **不是立刻停**，而是开一个
-  /// [_motionGrace] 宽限窗口（覆盖 Android overscroll 的 spring-back 收尾），
-  /// 同时在帧末（安全时机，避开 build/paint 期）补一次对齐。
+  /// 任一祖先滚动容器开始滚动/翻页/回弹 → 恢复每帧几何检查；
+  /// 全部停下来 → **不是立刻停**，而是开一个 [_motionGrace] 宽限窗口（覆盖
+  /// Android overscroll 的 spring-back 收尾），同时在帧末（安全时机，避开
+  /// build/paint 期）补一次对齐。
   void _handleScrollActivity() {
-    final position = _scrollPosition;
-    if (position == null) return;
-    if (position.isScrollingNotifier.value) {
+    if (_scrollPositions.isEmpty) {
+      _trackMotion = true;
+      return;
+    }
+    if (_isAnyScrolling()) {
       _trackMotion = true;
       return;
     }
@@ -1419,8 +1506,12 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
   @override
   void detach() {
     _activeBlurPatches.remove(this);
-    _scrollPosition?.isScrollingNotifier.removeListener(_handleScrollActivity);
-    _scrollPosition = null;
+    for (final position in _scrollPositions) {
+      position.isScrollingNotifier.removeListener(_handleScrollActivity);
+    }
+    _scrollPositions = const <ScrollPosition>[];
+    // 重新 attach 时若没走到 updateRenderObject，保守地退回「每帧检查」。
+    _trackMotion = true;
     _paintedGeometry = null;
     super.detach();
   }
