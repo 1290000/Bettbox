@@ -160,6 +160,14 @@ class WallpaperBackdrop extends ConsumerStatefulWidget {
 class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
   WallpaperFrame? _frame;
 
+  /// 本组 BackdropGroup 的稳定 key：**必须**在 State 生命周期内保持不变。
+  ///
+  /// `BackdropGroup` 构造器在未传 backdropKey 时会 `backdropKey ?? BackdropKey()`
+  /// 新建一个 —— 若这里不显式传入，每次本 State rebuild（壁纸帧/透明度/窗口尺寸等
+  /// 变化都会触发）就会换 key，`updateShouldNotify` 变为 true，整页所有
+  /// `BackdropFilter.grouped` 的 backdrop 捕获全部失效一帧 → 全页模糊闪一下。
+  final BackdropKey _backdropKey = BackdropKey();
+
   @override
   void initState() {
     super.initState();
@@ -220,7 +228,9 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
       // 壁纸 + 内容共享同一 BackdropGroup：壁纸在本组子树内、先于卡片/按钮绘制，
       // 卡片/按钮/底栏的 BackdropFilter.grouped 便以真实壁纸为 backdrop 实时模糊
       // （Flutter 官方对 Haze 的等价方案）。
+      // backdropKey 用 State 内恒定值，避免每次 rebuild 换 key 导致全页模糊闪一帧。
       child: BackdropGroup(
+        backdropKey: _backdropKey,
         child: Stack(
           fit: StackFit.expand,
           children: [
