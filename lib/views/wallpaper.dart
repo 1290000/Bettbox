@@ -371,6 +371,7 @@ class _WallpaperSettingsState extends ConsumerState<_WallpaperSettings> {
         );
       }),
     );
+    final isMobileView = ref.watch(isMobileViewProvider);
     final size = wallpaperAreaOf(MediaQuery.sizeOf(context));
     final source =
         _pictures[(
@@ -425,7 +426,11 @@ class _WallpaperSettingsState extends ConsumerState<_WallpaperSettings> {
         items: [const _WallpaperCards()],
       ),
       ...generateSection(
-        title: appLocalizations.wallpaperOpacity,
+        title: isMobileView
+            ? appLocalizations.wallpaperNavBar
+            : (system.isDesktop
+                  ? appLocalizations.wallpaperSidebarTitleBar
+                  : appLocalizations.wallpaperSidebar),
         items: [_WallpaperBars(onPreview: widget.onPreview)],
       ),
       ...generateSection(
@@ -581,12 +586,7 @@ class _WallpaperBars extends ConsumerWidget {
     return _WallpaperSliders(
       children: [
         _WallpaperSlider(
-          label: switch (isMobileView) {
-            true => appLocalizations.wallpaperNavBar,
-            false when system.isDesktop =>
-              appLocalizations.wallpaperSidebarTitleBar,
-            false => appLocalizations.wallpaperSidebar,
-          },
+          label: appLocalizations.wallpaperOpacity,
           value: bar,
           min: isMobileView ? min : 0,
           text: _percentOf(bar),
