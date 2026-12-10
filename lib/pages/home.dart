@@ -197,13 +197,6 @@ class _HomePageState extends State<HomePage> {
                 .watch(currentNavigationItemsStateProvider)
                 .value;
             final isMobile = ref.watch(isMobileViewProvider);
-            final keepAll =
-                isMobile &&
-                ref.watch(
-                  appSettingProvider.select(
-                    (state) => state.enableNavBarHapticFeedback,
-                  ),
-                );
             return _HomePageView(
               navigationItems: navigationItems,
               pageBuilder: (_, index) {
@@ -212,7 +205,11 @@ class _HomePageState extends State<HomePage> {
                   key: ValueKey(navigationItem.label),
                   item: navigationItem,
                   isMobile: isMobile,
-                  keep: navigationItem.keep || keepAll,
+                  // 只按页面自身声明的 keep 保留状态（dashboard 为 false）。
+                  // 不再与 `enableNavBarHapticFeedback`（切页动画的开关）耦合：
+                  // 否则「一开动画就把所有 tab keep 常驻」，内存等同于全 tab 常驻。
+                  // 相邻页仅靠 PageView 的 allowImplicitScrolling（±1 屏缓存）预热。
+                  keep: navigationItem.keep,
                 );
               },
             );
