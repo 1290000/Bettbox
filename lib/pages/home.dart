@@ -205,11 +205,15 @@ class _HomePageState extends State<HomePage> {
                   key: ValueKey(navigationItem.label),
                   item: navigationItem,
                   isMobile: isMobile,
-                  // 严格控内存：不 keep 任何 tab，页面常驻范围由 PageView 的
-                  // allowImplicitScrolling（当前 ±1 屏，最多 3 页）决定，离屏即销毁。
-                  // 副作用：离开 ±1 屏后，各 tab 的滚动位置/局部状态会重置
-                  //（后续如需恢复可用 PageStorageKey 补偿，不在本次范围）。
-                  keep: false,
+                  // 仅手机端严格控内存：不 keep 任何 tab，常驻范围收敛为 PageView 的
+                  // allowImplicitScrolling（当前 ±1 屏，最多 3 页），离屏即销毁；
+                  // 副作用是离屏后滚动位置/局部状态重置（后续可用 PageStorageKey 补）。
+                  // 桌面端 / Android TV 维持原有 keep 语义（navigationItem.keep）。
+                  // 注意 isMobileViewProvider 在 AndroidTV 上也返回 true，
+                  // 所以这里额外排除 isAndroidTV，避免 TV 被误判成手机而丢 keep。
+                  keep: (isMobile && !globalState.isAndroidTV)
+                      ? false
+                      : navigationItem.keep,
                 );
               },
             );
