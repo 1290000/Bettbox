@@ -279,6 +279,12 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
       child: CardSurface(
         radius: 20,
+        // 保持迁移前的汇总卡底色（light: surfaceContainerLowest / dark:
+        // surfaceContainerHigh），0%/无壁纸时与旧实现等价；边框由 [CardSurface]
+        // 提供（无壁纸下仍保留 outlineVariant 细边框，壁纸下为统一高光边框）。
+        color: isLight
+            ? context.colorScheme.surfaceContainerLowest
+            : context.colorScheme.surfaceContainerHigh,
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         child: Row(
           mainAxisAlignment: MainAxisAlignment.spaceAround,
@@ -383,6 +389,12 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
     // Padding 承担，保证 clip/blur 恰好等于卡片矩形。
     final card = CardSurface(
       radius: 16,
+      // 保持迁移前的平台行底色；且平台行原本无边框，这里显式关闭，
+      // 保证 0%/无壁纸时与旧实现等价（壁纸下也为无边框）。
+      color: isLight
+          ? context.colorScheme.surfaceContainerLowest
+          : context.colorScheme.surfaceContainerHigh,
+      border: false,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       child: Row(
         children: [
