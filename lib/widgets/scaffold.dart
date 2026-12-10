@@ -75,6 +75,65 @@ class CommonScaffoldState extends State<CommonScaffold> {
     return _appBarState.value.searchState?.query != null;
   }
 
+  // ── AppBar 记忆化（避免 body setState 连带重建 AppBar 的模糊图层）──────────
+  // 页面 body setState（例如流量统计页切「今日/本周/月」）会让本 State 的 build
+  // 重新执行，从而重新构建 AppBar。AppBar 内 `ActionGroup` 的
+  // `ClipRSuperellipse + BackdropFilter.grouped` 图层一旦跟着重建，重建的那一帧
+  // 拿不到（尚未捕获的）BackdropGroup 背景 → 按钮先「清晰/白块」一帧再模糊。
+  //
+  // 这里在「AppBar 输入值未变」时复用同一个 AppBar widget **实例**：
+  // `Element.updateChild` 对同一个 Widget 实例走 identical 短路，整棵 AppBar 子树
+  // （含 ActionGroup 的 BackdropFilter/裁剪图层）保持挂载、完全不重建，
+  // 于是切周期时按钮的首帧就是正确模糊、不再闪。
+  //
+  // 只有「值稳定」的输入才命中缓存（tear-off / const / 相同实例）；任何新创建的
+  // 闭包（`() => xxx`）都会被判为变化 → 照常重建，确保不会用到过期回调。
+  PreferredSizeWidget? _cachedAppBar;
+  ActionStyle? _cachedAppBarStyle;
+  Widget? _cachedAppBarOverride;
+  String? _cachedAppBarTitle;
+  Widget? _cachedAppBarTitleWidget;
+  bool? _cachedAppBarCenterTitle;
+  Widget? _cachedAppBarLeading;
+  VoidCallback? _cachedAppBarDoubleTap;
+  List<Widget>? _cachedAppBarActions;
+
+  static bool _sameAction(Widget a, Widget b) {
+    if (identical(a, b)) return true;
+    if (a.runtimeType != b.runtimeType || a.key != b.key) return false;
+    if (a is IconButton && b is IconButton) {
+      // onPressed 若是同一对象的方法 tear-off 则 `==` 为真；build 里新建的闭包为假
+      // → 判为变化、照常重建（宁多重建成，也不用过期回调）。
+      return a.onPressed == b.onPressed &&
+          identical(a.icon, b.icon) &&
+          a.tooltip == b.tooltip &&
+          a.isSelected == b.isSelected &&
+          a.iconSize == b.iconSize &&
+          identical(a.style, b.style);
+    }
+    return false;
+  }
+
+  static bool _sameActions(List<Widget>? a, List<Widget>? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null || a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_sameAction(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  bool _appBarUnchanged(ActionStyle actionStyle) =>
+      _cachedAppBar != null &&
+      _cachedAppBarStyle == actionStyle &&
+      identical(_cachedAppBarOverride, widget.appBar) &&
+      _cachedAppBarTitle == widget.title &&
+      identical(_cachedAppBarTitleWidget, widget.titleWidget) &&
+      _cachedAppBarCenterTitle == widget.centerTitle &&
+      identical(_cachedAppBarLeading, widget.leading) &&
+      identical(_cachedAppBarDoubleTap, widget.onAppBarDoubleTap) &&
+      _sameActions(_cachedAppBarActions, widget.actions);
+
   bool get _isEdit {
     final editState = _appBarState.value.editState;
     if (editState == null) {
@@ -128,6 +187,14 @@ class CommonScaffoldState extends State<CommonScaffold> {
       ),
       child: child,
     );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 主题 / 语言 / MediaQuery 等 inherited 依赖变化时，AppBar 的样式与文案可能
+    // 失效 → 丢弃记忆化结果，强制按新依赖重建一次。
+    _cachedAppBar = null;
   }
 
   @override
@@ -309,7 +376,10 @@ class CommonScaffoldState extends State<CommonScaffold> {
   }
 
   PreferredSizeWidget _buildAppBar(ActionStyle actionStyle) {
-    return PreferredSize(
+    // 输入值未变 → 复用同一个 AppBar 实例（见上方记忆化说明）：Scaffold 侧的
+    // `updateChild` 会因 identical 而短路，AppBar 子树（含按钮模糊图层）不重建。
+    if (_appBarUnchanged(actionStyle)) return _cachedAppBar!;
+    final appBar = PreferredSize(
       preferredSize: const Size.fromHeight(kToolbarHeight),
       child: Stack(
         alignment: Alignment.bottomCenter,
@@ -351,6 +421,16 @@ class CommonScaffoldState extends State<CommonScaffold> {
         ],
       ),
     );
+    _cachedAppBar = appBar;
+    _cachedAppBarStyle = actionStyle;
+    _cachedAppBarOverride = widget.appBar;
+    _cachedAppBarTitle = widget.title;
+    _cachedAppBarTitleWidget = widget.titleWidget;
+    _cachedAppBarCenterTitle = widget.centerTitle;
+    _cachedAppBarLeading = widget.leading;
+    _cachedAppBarDoubleTap = widget.onAppBarDoubleTap;
+    _cachedAppBarActions = widget.actions;
+    return appBar;
   }
 
   @override
