@@ -295,7 +295,9 @@ class WallpaperFab extends ConsumerWidget {
             child: child,
           );
     if (sigma > 0) {
-      content = ClipRSuperellipse(
+      // sigma>0 时只用 grouped 真模糊，不再额外叠一层清晰 WallpaperPatch 底图，
+      // 避免清晰底与模糊层边界不一致导致的“清晰环/模糊光圈”。
+      return ClipRSuperellipse(
         borderRadius: BorderRadius.circular(radius),
         child: BackdropFilter.grouped(
           filter: ui.ImageFilter.blur(

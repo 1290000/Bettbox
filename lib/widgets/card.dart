@@ -269,13 +269,17 @@ class CommonCard extends StatelessWidget {
         ? _CardPressScale(builder: buildCard)
         : buildCard(null);
 
+    // 入场 fade/scale 放进 filter 内层：filter 始终 opacity=1 只对卡片内容淡入，
+    // 避免外层 Opacity(saveLayer) 隔离 backdrop，导致切换页面时“先清晰/空白再出现模糊”的闪一下。
+    Widget content = card;
+    if (enterAnimated) content = FadeScaleEnterBox(child: content);
+
     final sigma = WallpaperScope.cardBlurSigmaOf(context);
-    Widget result = card;
     if (sigma > 0) {
       // 真·实时背景模糊：BackdropFilter.grouped 自动向上查找最近 WallpaperBackdrop
       // 的 BackdropGroup，以真实壁纸为 backdrop 做合成阶段模糊；clip 到卡片圆角限定范围。
       // 所有卡片 filter 参数完全一致 → 引擎合并为单次背景捕获/模糊 pass（Haze 等价）。
-      result = ClipRSuperellipse(
+      return ClipRSuperellipse(
         borderRadius: BorderRadius.circular(actualRadius),
         child: BackdropFilter.grouped(
           filter: ui.ImageFilter.blur(
@@ -283,15 +287,11 @@ class CommonCard extends StatelessWidget {
             sigmaY: sigma,
             tileMode: ui.TileMode.mirror,
           ),
-          child: card,
+          child: content,
         ),
       );
     }
-
-    return switch (enterAnimated) {
-      true => FadeScaleEnterBox(child: result),
-      false => result,
-    };
+    return content;
   }
 }
 

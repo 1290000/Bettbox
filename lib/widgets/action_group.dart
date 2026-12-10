@@ -53,37 +53,55 @@ class ActionGroup extends ConsumerWidget {
     final extent = style == ActionStyle.circle || children.length <= 1
         ? actionGroupHeight
         : actionGroupHeight + 4;
-    final layout = _ActionGroupLayout(
+    final sigma = WallpaperScope.barBlurSigmaOf(context);
+    return _ActionGroupLayout(
       style: style,
       color: color,
       side: side,
       textDirection: Directionality.of(context),
       children: [
         for (final (index, child) in children.indexed)
-          _buildSlot(
-            child,
-            _shapeFor(
-              isFirst: index == 0,
-              isLast: index == children.length - 1,
+          _wrapSlot(
+            _buildSlot(
+              child,
+              _shapeFor(
+                isFirst: index == 0,
+                isLast: index == children.length - 1,
+              ),
+              extent,
+              baseStyle,
             ),
-            extent,
-            baseStyle,
+            isFirst: index == 0,
+            isLast: index == children.length - 1,
+            sigma: sigma,
           ),
       ],
     );
-    // 按钮组的实时背景模糊（与底栏同源 sigma）：BackdropFilter.grouped 以真实壁纸
-    // 为 backdrop，clip 到组整体圆角范围。0% / 无壁纸时不加，保持原样。
-    final sigma = WallpaperScope.barBlurSigmaOf(context);
-    if (sigma <= 0) return layout;
+  }
+
+  // 逐按钮按「自身圆角」clip + grouped，避免整组统一 clip 在按钮之间/边缘露出模糊光圈。
+  Widget _wrapSlot(
+    Widget slot, {
+    required bool isFirst,
+    required bool isLast,
+    required double sigma,
+  }) {
+    if (sigma <= 0) return slot;
+    final radius = switch (style) {
+      ActionStyle.circle => actionGroupHeight / 2,
+      ActionStyle.group => (isFirst || isLast) ? actionGroupHeight / 2 : 10.0,
+      ActionStyle.capsule => actionGroupHeight / 2,
+      _ => actionGroupHeight / 2,
+    };
     return ClipRSuperellipse(
-      borderRadius: BorderRadius.circular(actionGroupHeight / 2),
+      borderRadius: BorderRadius.circular(radius),
       child: BackdropFilter.grouped(
         filter: ui.ImageFilter.blur(
           sigmaX: sigma,
           sigmaY: sigma,
           tileMode: ui.TileMode.mirror,
         ),
-        child: layout,
+        child: slot,
       ),
     );
   }
