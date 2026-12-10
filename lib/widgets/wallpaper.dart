@@ -16,19 +16,19 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
-/// 「预模糊壁纸纹理」POC 的**全局**默认开关（编译期注入）。
+/// 「预模糊壁纸纹理」全局开关（编译期注入）。**默认为 texture 路径。**
 ///
-/// * 默认构建（不带 `--dart-define`）→ `false`：`CommonCard` / `CardSurface` /
-///   `CardBlurViewport` 全部走原有的 `ClipRSuperellipse + BackdropFilter.grouped`
-///   实时模糊，行为与改动前逐字一致。
-/// * 实验包：`flutter build apk --dart-define=BLUR_TEXTURE=true` → 上述三个组件的
-///   `useBlurTexture` 默认变 true，卡片/列表模糊层改用
-///   [WallpaperBlurPatch]（一次生成纹理、按位置采样，零 filter）。
+/// * 默认构建（不带 `--dart-define`）→ `true`：`CommonCard` / `CardSurface` /
+///   `CardBlurViewport` 都用 [WallpaperBlurPatch]（一次生成纹理、按位置采样，
+///   零 `BackdropFilter`），卡片侧实时 filter 数从 O(卡片数) 降到 0。
+/// * 应急回退：`flutter build apk --dart-define=BLUR_TEXTURE=false` → 三个组件
+///   回到原有的 `ClipRSuperellipse + BackdropFilter.grouped` 实时模糊。
 ///
 /// 单个调用点仍可显式覆盖（`useBlurTexture: false/true`）做 A/B。
 const bool kUseBlurTextureDefault = bool.fromEnvironment(
   'BLUR_TEXTURE',
-  defaultValue: false,
+  // 默认走 texture；`--dart-define=BLUR_TEXTURE=false` 仅作应急回退。
+  defaultValue: true,
 );
 
 class WallpaperScope extends ConsumerWidget {
