@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
@@ -755,17 +756,36 @@ class ContinuousListItem extends StatelessWidget {
     final dividerColor = context.colorScheme.outlineVariant.withValues(
       alpha: isLight ? 0.45 : 0.25,
     );
+    final borderRadius = BorderRadius.vertical(
+      top: isFirst ? const Radius.circular(20) : Radius.zero,
+      bottom: isLast ? const Radius.circular(20) : Radius.zero,
+    );
 
-    return _ContinuousItemFrame(
+    final frame = _ContinuousItemFrame(
       color: context.colorScheme.cardColor.withValues(
         alpha: WallpaperScope.translucencyOf(context),
       ),
-      borderRadius: BorderRadius.vertical(
-        top: isFirst ? const Radius.circular(20) : Radius.zero,
-        bottom: isLast ? const Radius.circular(20) : Radius.zero,
-      ),
+      borderRadius: borderRadius,
       dividerColor: isLast ? null : dividerColor,
       child: Material(type: MaterialType.transparency, child: child),
+    );
+
+    // 卡片模糊：与 CommonCard 一致的 compositor 级实时背景模糊
+    // （BackdropFilter.grouped 自动以真实壁纸为 backdrop）。
+    // 逐项按自身圆角裁剪：相邻项之间没有缝隙、首尾圆角与卡片一致，
+    // 因此连续列表整体模糊连续、无竖缝。无壁纸/0% 时不加任何图层。
+    final sigma = WallpaperScope.cardBlurSigmaOf(context);
+    if (sigma <= 0) return frame;
+    return ClipRSuperellipse(
+      borderRadius: borderRadius,
+      child: BackdropFilter.grouped(
+        filter: ui.ImageFilter.blur(
+          sigmaX: sigma,
+          sigmaY: sigma,
+          tileMode: ui.TileMode.mirror,
+        ),
+        child: frame,
+      ),
     );
   }
 }
