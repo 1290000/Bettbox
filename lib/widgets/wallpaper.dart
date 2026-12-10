@@ -1018,11 +1018,13 @@ class WallpaperBlurPatch extends StatefulWidget {
 
 class _WallpaperBlurPatchState extends State<WallpaperBlurPatch> {
   WallpaperBlurTexture? _source;
+  ScrollPosition? _scrollPosition;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _bind(WallpaperBlurScope.of(context)?.source);
+    _scrollPosition = _resolveScrollPosition();
   }
 
   void _bind(WallpaperBlurTexture? next) {
@@ -1032,6 +1034,20 @@ class _WallpaperBlurPatchState extends State<WallpaperBlurPatch> {
     next?.retain();
   }
 
+  /// 取最近的 [Scrollable] 的滚动位置，用于「只在滚动/翻页/回弹活跃时检查几何」。
+  ///
+  /// 拿不到（不在滚动容器里 / position 尚未创建）时返回 null → 渲染对象退化为
+  /// 每帧检查（保守但正确）。
+  ScrollPosition? _resolveScrollPosition() {
+    final scrollable = Scrollable.maybeOf(context);
+    if (scrollable == null) return null;
+    try {
+      return scrollable.position;
+    } on TypeError {
+      return null;
+    }
+  }
+
   @override
   void dispose() {
     _source?.release();
@@ -1039,26 +1055,28 @@ class _WallpaperBlurPatchState extends State<WallpaperBlurPatch> {
     super.dispose();
   }
 
+  Widget _fallbackLayer(SizedBox placeholder) => ClipRSuperellipse(
+    borderRadius: BorderRadius.circular(widget.radius),
+    child: BackdropFilter.grouped(
+      filter: ui.ImageFilter.blur(
+        sigmaX: widget.sigma,
+        sigmaY: widget.sigma,
+        tileMode: ui.TileMode.mirror,
+      ),
+      child: placeholder,
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     final scope = WallpaperBlurScope.of(context);
     // WallpaperGate(isEnabled: false) 会把 frame 置空：此时不该出现壁纸模糊。
     final isEnabled = _WallpaperSurface.of(context)?.frame != null;
     final child = widget.child ?? const SizedBox.shrink();
-    final texture = scope?.texture;
     if (!isEnabled) return child;
-    if (texture != null && scope != null && scope.scale > 0) {
-      return _WallpaperBlurTexturePatch(
-        texture: texture,
-        covered: scope.backdropRect,
-        scale: scope.scale,
-        box: scope.box,
-        radius: widget.radius,
-        child: child,
-      );
-    }
-    if (widget.sigma > 0) {
-      // 暖机兜底：与改动前的实时模糊等价。
+    if (scope == null) {
+      // 没有纹理上下文（桌面/TV 等不建 WallpaperBackdrop 的路径）：保持原实时模糊。
+      if (widget.sigma <= 0) return child;
       return ClipRSuperellipse(
         borderRadius: BorderRadius.circular(widget.radius),
         child: BackdropFilter.grouped(
@@ -1071,24 +1089,136 @@ class _WallpaperBlurPatchState extends State<WallpaperBlurPatch> {
         ),
       );
     }
-    // 未就绪 → 透明（child 照常绘制半透底色）。
-    return child;
+    return _WallpaperBlurLayer(
+      texture: scope.scale > 0 ? scope.texture : null,
+      // 暖机兜底：与改动前的实时模糊等价（纹理就绪前 + 交叉淡入期间同帧共存）。
+      fallback: widget.sigma > 0
+          ? _fallbackLayer(const SizedBox.expand())
+          : const SizedBox.shrink(),
+      covered: scope.backdropRect,
+      scale: scope.scale,
+      box: scope.box,
+      radius: widget.radius,
+      scrollPosition: _scrollPosition,
+      child: child,
+    );
   }
 }
 
-class _WallpaperBlurTexturePatch extends SingleChildRenderObjectWidget {
-  final ui.Image texture;
+/// 纹理层 + 暖机兜底层（交叉淡入）。
+///
+/// 结构刻意保持**稳定**：`Stack` 的 index 0 永远是 `Positioned.fill`（兜底
+/// 模糊层），index 1 永远是 [_WallpaperBlurTexturePatch]，卡片 [child] 始终挂在
+/// index 1 之下 —— 这样「兜底 → 纹理」切换不会重挂卡片子树（不丢 State、不闪）。
+/// 切换用 120ms 交叉淡入，避免低 sigma 下从实时高斯换成降采样纹理时的 pop/发糊。
+class _WallpaperBlurLayer extends StatefulWidget {
+  final ui.Image? texture;
+  final Widget fallback;
   final Rect covered;
   final double scale;
   final ValueGetter<RenderBox?> box;
   final double radius;
+  final ScrollPosition? scrollPosition;
+  final Widget child;
 
-  const _WallpaperBlurTexturePatch({
+  const _WallpaperBlurLayer({
     required this.texture,
+    required this.fallback,
     required this.covered,
     required this.scale,
     required this.box,
     required this.radius,
+    required this.scrollPosition,
+    required this.child,
+  });
+
+  @override
+  State<_WallpaperBlurLayer> createState() => _WallpaperBlurLayerState();
+}
+
+class _WallpaperBlurLayerState extends State<_WallpaperBlurLayer>
+    with SingleTickerProviderStateMixin {
+  static const _fadeDuration = Duration(milliseconds: 120);
+
+  late final AnimationController _fade = AnimationController(
+    vsync: this,
+    duration: _fadeDuration,
+    // 创建时就已有纹理（例如本 patch 晚于纹理创建）→ 直接完全不透明，不淡入。
+    value: widget.texture == null ? 0 : 1,
+  )..addListener(_handleTick);
+
+  void _handleTick() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didUpdateWidget(_WallpaperBlurLayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final wasReady = oldWidget.texture != null;
+    final isReady = widget.texture != null;
+    if (!wasReady && isReady) {
+      // 0 → 1 的 forward 不会同步改 value（不 notify → 不会在 build 期 setState）。
+      _fade.forward();
+    } else if (wasReady && !isReady) {
+      // 纹理被回收：本帧照常用兜底，下一帧再把进度归零（避免 build 期 notify）。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.texture == null) _fade.value = 0;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _fade.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final alpha = _fade.value;
+    final showFallback = widget.texture == null || alpha < 1;
+    return Stack(
+      fit: StackFit.passthrough,
+      // 卡片可能画出自己边界（边框/入场缩放）：保持与改动前一样不裁剪。
+      clipBehavior: Clip.none,
+      children: [
+        Positioned.fill(
+          child: IgnorePointer(
+            child: showFallback ? widget.fallback : const SizedBox.shrink(),
+          ),
+        ),
+        _WallpaperBlurTexturePatch(
+          texture: widget.texture,
+          alpha: alpha,
+          covered: widget.covered,
+          scale: widget.scale,
+          box: widget.box,
+          radius: widget.radius,
+          scrollPosition: widget.scrollPosition,
+          child: widget.child,
+        ),
+      ],
+    );
+  }
+}
+
+class _WallpaperBlurTexturePatch extends SingleChildRenderObjectWidget {
+  final ui.Image? texture;
+  final double alpha;
+  final Rect covered;
+  final double scale;
+  final ValueGetter<RenderBox?> box;
+  final double radius;
+  final ScrollPosition? scrollPosition;
+
+  const _WallpaperBlurTexturePatch({
+    required this.texture,
+    required this.alpha,
+    required this.covered,
+    required this.scale,
+    required this.box,
+    required this.radius,
+    required this.scrollPosition,
     super.child,
   });
 
@@ -1096,10 +1226,12 @@ class _WallpaperBlurTexturePatch extends SingleChildRenderObjectWidget {
   RenderObject createRenderObject(BuildContext context) {
     return RenderWallpaperBlurPatch()
       ..texture = texture
+      ..alpha = alpha
       ..covered = covered
       ..scale = scale
       ..box = box
-      ..radius = radius;
+      ..radius = radius
+      ..scrollPosition = scrollPosition;
   }
 
   @override
@@ -1109,23 +1241,27 @@ class _WallpaperBlurTexturePatch extends SingleChildRenderObjectWidget {
   ) {
     renderObject
       ..texture = texture
+      ..alpha = alpha
       ..covered = covered
       ..scale = scale
       ..box = box
-      ..radius = radius;
+      ..radius = radius
+      ..scrollPosition = scrollPosition;
   }
 }
 
 /// 活动中的模糊切片。[SchedulerBinding] 没有「移除常驻帧回调」的接口，因此
 /// 全局只注册**一条**帧回调，由它遍历这里登记的切片（通常只有几个）。
-final Set<RenderWallpaperBlurPatch> _activeBlurPatches =
-    <RenderWallpaperBlurPatch>{};
+///
+/// 用 [List] 而不是 [Set]：每帧遍历不做临时拷贝（`Set.toList` 会每帧分配）。
+final List<RenderWallpaperBlurPatch> _activeBlurPatches =
+    <RenderWallpaperBlurPatch>[];
 bool _blurFrameCallbackRegistered = false;
 
 void _handleBlurPatchFrame(Duration timeStamp) {
-  if (_activeBlurPatches.isEmpty) return;
-  for (final patch in _activeBlurPatches.toList(growable: false)) {
-    patch._checkMoved();
+  // 直接在 List 上按索引遍历：不产生每帧临时分配，且遍历中被 detach 也安全。
+  for (var index = 0; index < _activeBlurPatches.length; index++) {
+    _activeBlurPatches[index]._checkMoved();
   }
 }
 
@@ -1145,10 +1281,16 @@ void _handleBlurPatchFrame(Duration timeStamp) {
 /// `markNeedsPaint()`，保证切片始终跟随卡片在壁纸上的真实几何。
 class RenderWallpaperBlurPatch extends RenderProxyBox {
   ui.Image? _texture;
+  double _alpha = 1;
   Rect _covered = Rect.zero;
   double _scale = 0;
   ValueGetter<RenderBox?>? _box;
   double _radius = 0;
+  ScrollPosition? _scrollPosition;
+
+  /// 「只在滚动/翻页/回弹活跃时才每帧检查几何」：位置为 null（不在滚动容器里）
+  /// 时保持每帧检查（保守），拿到 [ScrollPosition] 时由 `isScrollingNotifier` 驱动。
+  bool _trackMotion = true;
 
   /// 上次绘制时本组件在 **backdrop 坐标系** 里的真实几何（含祖先 Transform）。
   Rect? _paintedGeometry;
@@ -1156,6 +1298,12 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
   set texture(ui.Image? value) {
     if (identical(_texture, value)) return;
     _texture = value;
+    markNeedsPaint();
+  }
+
+  set alpha(double value) {
+    if (_alpha == value) return;
+    _alpha = value;
     markNeedsPaint();
   }
 
@@ -1183,6 +1331,35 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
     markNeedsPaint();
   }
 
+  set scrollPosition(ScrollPosition? value) {
+    if (identical(_scrollPosition, value)) return;
+    _scrollPosition?.isScrollingNotifier.removeListener(_handleScrollActivity);
+    _scrollPosition = value;
+    final position = value;
+    if (position == null) {
+      _trackMotion = true;
+    } else {
+      position.isScrollingNotifier.addListener(_handleScrollActivity);
+      _trackMotion = true;
+    }
+    markNeedsPaint();
+  }
+
+  /// 滚动/翻页/回弹开始 → 恢复每帧几何检查；结束 → 停掉每帧检查，并在帧末
+  /// （安全时机，不会踩到 build/paint 期）补一次对齐，避免停在「差一帧」上。
+  void _handleScrollActivity() {
+    final position = _scrollPosition;
+    if (position == null) return;
+    if (position.isScrollingNotifier.value) {
+      _trackMotion = true;
+      return;
+    }
+    _trackMotion = false;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (attached) _checkMoved(force: true);
+    });
+  }
+
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
@@ -1198,19 +1375,24 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
   @override
   void detach() {
     _activeBlurPatches.remove(this);
+    _scrollPosition?.isScrollingNotifier.removeListener(_handleScrollActivity);
+    _scrollPosition = null;
     _paintedGeometry = null;
     super.detach();
   }
 
   /// 本组件在 backdrop 坐标系里的真实矩形：**两个角点**都过
-  /// `localToGlobal(ancestor: backdrop)`，因此祖先链上的
+  /// `getTransformTo(backdrop)`，因此祖先链上的
   /// `Transform`（例如回弹拉伸的 `scaleY` 矩阵）会被算进来 —— 拉伸时拿到的是
   /// 「屏幕上被拉长的卡片」而不是未变换的布局矩形。
+  ///
+  /// 只做一次 `getTransformTo`（两次 `localToGlobal` 会各自走一遍祖先链）。
   Rect _backdropGeometry(RenderBox backdrop) {
-    final topLeft = localToGlobal(Offset.zero, ancestor: backdrop);
-    final bottomRight = localToGlobal(
+    final transform = getTransformTo(backdrop);
+    final topLeft = MatrixUtils.transformPoint(transform, Offset.zero);
+    final bottomRight = MatrixUtils.transformPoint(
+      transform,
       Offset(size.width, size.height),
-      ancestor: backdrop,
     );
     return Rect.fromLTRB(
       math.min(topLeft.dx, bottomRight.dx),
@@ -1220,8 +1402,9 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
     );
   }
 
-  /// 仅在有帧时执行：几何（位置**或**拉伸比例）变了才要求重绘，不会自激出空帧。
-  void _checkMoved() {
+  /// 仅在有帧时执行；几何（位置**或**拉伸比例）变了才要求重绘，不会自激出空帧。
+  void _checkMoved({bool force = false}) {
+    if (!force && !_trackMotion) return;
     if (!attached || !hasSize) return;
     final backdrop = _box?.call();
     // 帧回调可能在页面切换的中途执行：backdrop 已 detach 时直接跳过。
@@ -1241,7 +1424,10 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
     final texture = _texture;
     final backdrop = _box?.call();
     final scale = _scale;
+    final alpha = _alpha;
     if (texture == null || backdrop == null || !backdrop.hasSize) return;
+    // 与 `_checkMoved` 对称的防御：切页中途 backdrop 可能已 detach。
+    if (!backdrop.attached || alpha <= 0) return;
     if (scale <= 0 || size.isEmpty) return;
     final cardRect = _backdropGeometry(backdrop);
     _paintedGeometry = cardRect;
@@ -1301,7 +1487,11 @@ class RenderWallpaperBlurPatch extends RenderProxyBox {
         source,
         target,
         // 纹理本身已模糊，双线性上采样足够；low 比 medium 便宜（不建 mipmap）。
-        Paint()..filterQuality = FilterQuality.low,
+        // alpha < 1 只出现在「暖机兜底 → 纹理」的交叉淡入（约 120ms）里：
+        // drawImage 用 paint.color 的 alpha 调制即可，不需要 saveLayer。
+        Paint()
+          ..filterQuality = FilterQuality.low
+          ..color = Color.fromRGBO(255, 255, 255, alpha),
       )
       ..restore();
   }
