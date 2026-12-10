@@ -127,6 +127,7 @@ class CommonCard extends StatelessWidget {
     this.clipBehavior = Clip.antiAlias,
     this.elevated = true,
     this.subtle = false,
+    this.useBlurTexture = kUseBlurTextureDefault,
   }) : isSelected = isSelected ?? false;
 
   final bool enterAnimated;
@@ -142,6 +143,14 @@ class CommonCard extends StatelessWidget {
   final Clip clipBehavior;
   final bool elevated;
   final bool subtle;
+
+  /// 是否改用「预模糊壁纸纹理」采样替代实时 `BackdropFilter`（POC）。
+  ///
+  /// 默认取编译期开关 [kUseBlurTextureDefault]（默认 false = 现有行为）。
+  /// true 时用 [WallpaperBlurPatch] 替代
+  /// `ClipRSuperellipse + BackdropFilter.grouped`：纹理画在最底层，卡片自身
+  /// 的半透底色/边框/圆角/按压态仍由 [OutlinedButton] 画在纹理之上（层叠不变）。
+  final bool useBlurTexture;
 
   // final WidgetStateProperty<Color?>? backgroundColor;
   // final WidgetStateProperty<BorderSide?>? borderSide;
@@ -278,6 +287,15 @@ class CommonCard extends StatelessWidget {
 
     final sigma = WallpaperScope.cardBlurSigmaOf(context);
     if (sigma > 0) {
+      if (useBlurTexture) {
+        // POC：纹理路径。圆角裁剪 + 纹理采样都在 patch 内部完成，零 filter；
+        // 纹理未就绪时 patch 内部临时退回 BackdropFilter.grouped（sigma 驱动）。
+        return WallpaperBlurPatch(
+          radius: actualRadius,
+          sigma: sigma,
+          child: content,
+        );
+      }
       // 真·实时背景模糊：BackdropFilter.grouped 自动向上查找最近 WallpaperBackdrop
       // 的 BackdropGroup，以真实壁纸为 backdrop 做合成阶段模糊；clip 到卡片圆角限定范围。
       // 所有卡片 filter 参数完全一致 → 引擎合并为单次背景捕获/模糊 pass（Haze 等价）。
@@ -317,7 +335,7 @@ class CardSurface extends StatelessWidget {
     this.color,
     this.border = true,
     this.enableBlur = true,
-    this.useBlurTexture = false,
+    this.useBlurTexture = kUseBlurTextureDefault,
   });
 
   /// 卡片内容。
@@ -339,7 +357,7 @@ class CardSurface extends StatelessWidget {
   /// 是否启用实时背景模糊（仅在壁纸下生效）。
   final bool enableBlur;
 
-  /// 是否改用「预模糊壁纸纹理」采样（POC，默认关闭）。
+  /// 是否改用「预模糊壁纸纹理」采样（POC，默认跟 [kUseBlurTextureDefault]）。
   ///
   /// true 时用 [WallpaperBlurPatch]（一次生成、按位置采样，零 BackdropFilter）
   /// 替代 `ClipRSuperellipse + BackdropFilter.grouped`；纹理未就绪的前几帧会
@@ -444,7 +462,7 @@ class CardBlurViewport extends StatefulWidget {
     this.padding,
     this.controller,
     this.contentExtent,
-    this.useBlurTexture = false,
+    this.useBlurTexture = kUseBlurTextureDefault,
   });
 
   /// 列表/滚动内容。
@@ -466,7 +484,7 @@ class CardBlurViewport extends StatefulWidget {
   /// 显式指定的内容高度（已含内边距）。提供时优先于内部测量。
   final double? contentExtent;
 
-  /// 是否改用「预模糊壁纸纹理」采样（POC，默认关闭）。
+  /// 是否改用「预模糊壁纸纹理」采样（POC，默认跟 [kUseBlurTextureDefault]）。
   ///
   /// true 时模糊层用 [WallpaperBlurPatch]（零 BackdropFilter）；
   /// 纹理未就绪时仍退回实时 `BackdropFilter.grouped`，保证观感连续。
