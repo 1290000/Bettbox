@@ -205,11 +205,11 @@ class _HomePageState extends State<HomePage> {
                   key: ValueKey(navigationItem.label),
                   item: navigationItem,
                   isMobile: isMobile,
-                  // 只按页面自身声明的 keep 保留状态（dashboard 为 false）。
-                  // 不再与 `enableNavBarHapticFeedback`（切页动画的开关）耦合：
-                  // 否则「一开动画就把所有 tab keep 常驻」，内存等同于全 tab 常驻。
-                  // 相邻页仅靠 PageView 的 allowImplicitScrolling（±1 屏缓存）预热。
-                  keep: navigationItem.keep,
+                  // 严格控内存：不 keep 任何 tab，页面常驻范围由 PageView 的
+                  // allowImplicitScrolling（当前 ±1 屏，最多 3 页）决定，离屏即销毁。
+                  // 副作用：离开 ±1 屏后，各 tab 的滚动位置/局部状态会重置
+                  //（后续如需恢复可用 PageStorageKey 补偿，不在本次范围）。
+                  keep: false,
                 );
               },
             );
