@@ -89,10 +89,11 @@ class ActionGroup extends ConsumerWidget {
       children: slots,
     );
     if (sigma <= 0 || !isCapsule) return layout;
-    // capsule：父层画的是整条连续半透胶囊，故对整体一次性 clip + grouped，
-    // 连续模糊、相邻按钮之间无未模糊竖缝。
-    return ClipRSuperellipse(
-      borderRadius: BorderRadius.circular(actionGroupHeight / 2),
+    // capsule：父层画的是「高 actionGroupHeight、垂直居中(top=差/2)、连续」的半透胶囊。
+    // 这里把模糊裁剪到该胶囊矩形（宽=布局宽、高=actionGroupHeight、垂直居中、圆角=高/2），
+    // 连续模糊无段间竖缝，且胶囊上下/两端不再有模糊溢出带。
+    return ClipPath(
+      clipper: const _CapsuleBlurClipper(),
       child: BackdropFilter.grouped(
         filter: ui.ImageFilter.blur(
           sigmaX: sigma,
@@ -156,6 +157,25 @@ class ActionGroup extends ConsumerWidget {
       child: child,
     ),
   );
+}
+
+/// 把 capsule 的模糊裁剪到「高 actionGroupHeight、垂直居中的连续胶囊」矩形，
+/// 与实际绘制的背景胶囊严格对齐（半径 = 高/2，端部为半圆，与 RSuperellipse 胶囊一致），
+/// 消除胶囊上下/两端约 4px 的模糊溢出带。
+class _CapsuleBlurClipper extends CustomClipper<Path> {
+  const _CapsuleBlurClipper();
+
+  @override
+  Path getClip(Size size) {
+    final top = (size.height - actionGroupHeight) / 2;
+    final rect = Rect.fromLTWH(0, top, size.width, actionGroupHeight);
+    return Path()..addRRect(
+      RRect.fromRectAndRadius(rect, Radius.circular(actionGroupHeight / 2)),
+    );
+  }
+
+  @override
+  bool shouldReclip(_CapsuleBlurClipper oldClipper) => false;
 }
 
 class _ActionGroupScope extends InheritedWidget {
