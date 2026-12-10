@@ -71,6 +71,18 @@ class CommonScaffoldState extends State<CommonScaffold> {
   final _textController = TextEditingController();
   final _searchFocusNode = FocusNode();
 
+  /// AppBar 按钮组专用的稳定 BackdropKey。
+  ///
+  /// 背景模糊的 `BackdropFilter.grouped` 以「最近的 `BackdropGroup` 的 backdropKey」
+  /// 共享同一次 backdrop 捕获。若与 body 里卡片共用同一个 key，body 内任何 filter
+  /// 图的增删（例如流量统计页切周期时 `_result = null` → 卡片整批消失/重建）都会
+  /// 让这一次共享捕获在那一帧失效 → AppBar 按钮先露半透底「白块/清晰」一帧再模糊。
+  ///
+  /// 这里给 AppBar 一个**生命周期内不变**的独立 BackdropKey：它的捕获只取决于
+  /// AppBar 自己的按钮（切周期时这些按钮完全不变），因此不受 body 抖动影响，
+  /// 首帧即模糊。
+  final BackdropKey _appBarBackdropKey = BackdropKey();
+
   bool get _isSearch {
     return _appBarState.value.searchState?.query != null;
   }
@@ -381,44 +393,50 @@ class CommonScaffoldState extends State<CommonScaffold> {
     if (_appBarUnchanged(actionStyle)) return _cachedAppBar!;
     final appBar = PreferredSize(
       preferredSize: const Size.fromHeight(kToolbarHeight),
-      child: Stack(
-        alignment: Alignment.bottomCenter,
-        children: [
-          widget.appBar ??
-              ValueListenableBuilder<AppBarState>(
-                valueListenable: _appBarState,
-                builder: (_, state, _) {
-                  return _buildAppBarWrap(
-                    AppBar(
-                      centerTitle: widget.centerTitle ?? false,
-                      titleTextStyle: _isSearch
-                          ? null
-                          : pageTitleStyle(context),
-                      leading: genStyledLeading(
-                        context,
-                        _buildLeading(),
-                        actionStyle,
+      // AppBar 按钮组的模糊走**独立且稳定**的 BackdropGroup（key 见 _appBarBackdropKey）：
+      // 这样 AppBar 的 backdrop 捕获只由它自己的按钮决定，不会因 body setState 时
+      // 卡片 filter 的增删（共享 key 时会让当帧捕获失效）而闪一帧「清晰/白块」。
+      child: BackdropGroup(
+        backdropKey: _appBarBackdropKey,
+        child: Stack(
+          alignment: Alignment.bottomCenter,
+          children: [
+            widget.appBar ??
+                ValueListenableBuilder<AppBarState>(
+                  valueListenable: _appBarState,
+                  builder: (_, state, _) {
+                    return _buildAppBarWrap(
+                      AppBar(
+                        centerTitle: widget.centerTitle ?? false,
+                        titleTextStyle: _isSearch
+                            ? null
+                            : pageTitleStyle(context),
+                        leading: genStyledLeading(
+                          context,
+                          _buildLeading(),
+                          actionStyle,
+                        ),
+                        flexibleSpace: widget.onAppBarDoubleTap != null
+                            ? GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onDoubleTap: widget.onAppBarDoubleTap,
+                              )
+                            : null,
+                        title: _buildTitle(state.searchState),
+                        actions: _buildActions(
+                          state.searchState != null,
+                          state.actions.isNotEmpty
+                              ? state.actions
+                              : widget.actions ?? [],
+                          actionStyle,
+                        ),
                       ),
-                      flexibleSpace: widget.onAppBarDoubleTap != null
-                          ? GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onDoubleTap: widget.onAppBarDoubleTap,
-                            )
-                          : null,
-                      title: _buildTitle(state.searchState),
-                      actions: _buildActions(
-                        state.searchState != null,
-                        state.actions.isNotEmpty
-                            ? state.actions
-                            : widget.actions ?? [],
-                        actionStyle,
-                      ),
-                    ),
-                  );
-                },
-              ),
-          _buildLoading(),
-        ],
+                    );
+                  },
+                ),
+            _buildLoading(),
+          ],
+        ),
       ),
     );
     _cachedAppBar = appBar;
