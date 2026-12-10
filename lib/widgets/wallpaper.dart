@@ -8,6 +8,7 @@ import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/providers/providers.dart';
 import 'package:bett_box/state.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -160,6 +161,17 @@ class WallpaperBackdrop extends ConsumerStatefulWidget {
 class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
   WallpaperFrame? _frame;
 
+  /// 预模糊纹理控制器（见 [WallpaperBlurTexture]）。
+  ///
+  /// 只有子树里真的出现 [WallpaperBlurPatch]（它会在 `didChangeDependencies`
+  /// 里 `retain()`）时才生成纹理；默认路径（`BackdropFilter.grouped`）不产生
+  /// 任何 `ui.Image` 与额外 GPU pass，因此对现有观感/内存零影响。
+  final WallpaperBlurTexture _blur = WallpaperBlurTexture();
+
+  /// 首帧拿不到 backdrop 尺寸时的补帧配置状态（最多重试 3 次，避免自激）。
+  bool _sizeSyncScheduled = false;
+  int _sizeSyncRetries = 0;
+
   /// 本组 BackdropGroup 的稳定 key：**必须**在 State 生命周期内保持不变。
   ///
   /// `BackdropGroup` 构造器在未传 backdropKey 时会 `backdropKey ?? BackdropKey()`
@@ -171,6 +183,7 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
   @override
   void initState() {
     super.initState();
+    _blur.addListener(_handleBlurChanged);
     _apply(ref.read(wallpaperProvider));
     ref.listenManual(wallpaperProvider, (_, next) {
       setState(() => _apply(next));
@@ -212,8 +225,58 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
     return box is RenderBox ? box : null;
   }
 
+  /// 纹理生成完成（异步）：重建一次，让 [WallpaperBlurScope] 把新纹理下发。
+  void _handleBlurChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// 把「壁纸帧 + backdrop 尺寸 + 卡片 sigma」同步给纹理控制器。
+  ///
+  /// 只做轻量的 key 比较，真正的 `ui.Image` 生成由 [WallpaperBlurTexture] 在
+  /// 有消费者（`retain()` 过）时异步完成，不会阻塞首帧。
+  void _syncBlurTexture({
+    required WallpaperFrame? frame,
+    required ValueGetter<RenderBox?> box,
+    required double sigma,
+  }) {
+    // 依赖窗口尺寸/像素比：旋转、窗口缩放、跨屏拖动时重建并重新配置纹理。
+    final windowSize = MediaQuery.sizeOf(context);
+    final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
+    final renderBox = box();
+    final hasLayout =
+        renderBox != null && renderBox.hasSize && !renderBox.size.isEmpty;
+    if (hasLayout) {
+      _sizeSyncRetries = 0;
+    } else if (!windowSize.isEmpty) {
+      // 首帧 backdrop 还没 layout：先不生成（宁可用一帧实时模糊兜底，也不用
+      // 猜测尺寸生成一张会错位的纹理），帧尾补一次重建再配置。
+      _scheduleSizeSync();
+    }
+    _blur.request(
+      source: sigma > 0 && hasLayout ? frame?.image : null,
+      focus: frame?.focus ?? Offset.zero,
+      page: frame?.page ?? const Color(0x00000000),
+      stops: frame?.stops ?? const <WallpaperStop>[],
+      size: hasLayout ? renderBox.size : Size.zero,
+      sigma: sigma,
+      devicePixelRatio: devicePixelRatio,
+    );
+  }
+
+  void _scheduleSizeSync() {
+    if (_sizeSyncScheduled || _sizeSyncRetries >= 3) return;
+    _sizeSyncScheduled = true;
+    _sizeSyncRetries++;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _sizeSyncScheduled = false;
+      if (mounted) setState(() {});
+    });
+  }
+
   @override
   void dispose() {
+    _blur.removeListener(_handleBlurChanged);
+    _blur.dispose();
     _frame?.image.dispose();
     super.dispose();
   }
@@ -222,24 +285,43 @@ class _WallpaperBackdropState extends ConsumerState<WallpaperBackdrop> {
   Widget build(BuildContext context) {
     final frame = _frame;
     final parent = widget.isEnabled ? null : _WallpaperSurface.of(context);
-    return _WallpaperSurface(
-      frame: frame ?? parent?.frame,
-      box: parent?.box ?? _findBox,
-      // 壁纸 + 内容共享同一 BackdropGroup：壁纸在本组子树内、先于卡片/按钮绘制，
-      // 卡片/按钮/底栏的 BackdropFilter.grouped 便以真实壁纸为 backdrop 实时模糊
-      // （Flutter 官方对 Haze 的等价方案）。
-      // backdropKey 用 State 内恒定值，避免每次 rebuild 换 key 导致全页模糊闪一帧。
-      child: BackdropGroup(
-        backdropKey: _backdropKey,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            if (frame == null)
-              const SizedBox.shrink()
-            else
-              CustomPaint(painter: WallpaperPainter(frame)),
-            widget.child,
-          ],
+    final box = parent?.box ?? _findBox;
+    // 纹理只按「卡片模糊 sigma」预模糊一次；底栏/按钮的 sigma 差异由各自的
+    // 半透底色吸收（POC 先覆盖卡片，见 CardSurface/CardBlurViewport）。
+    final cardBlur = ref.watch(
+      themeSettingProvider.select((state) => state.wallpaper.cardBlurValue),
+    );
+    final opacity = frame?.opacity;
+    final sigma = opacity == null || opacity == 1
+        ? 0.0
+        : (cardBlur * maxCardBlur).clamp(0.0, maxCardBlur);
+    _syncBlurTexture(frame: frame, box: box, sigma: sigma);
+    return WallpaperBlurScope(
+      source: _blur,
+      texture: _blur.image,
+      backdropRect: _blur.backdropRect,
+      scale: _blur.scale,
+      generation: _blur.generation,
+      box: box,
+      child: _WallpaperSurface(
+        frame: frame ?? parent?.frame,
+        box: box,
+        // 壁纸 + 内容共享同一 BackdropGroup：壁纸在本组子树内、先于卡片/按钮绘制，
+        // 卡片/按钮/底栏的 BackdropFilter.grouped 便以真实壁纸为 backdrop 实时模糊
+        // （Flutter 官方对 Haze 的等价方案）。
+        // backdropKey 用 State 内恒定值，避免每次 rebuild 换 key 导致全页模糊闪一帧。
+        child: BackdropGroup(
+          backdropKey: _backdropKey,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (frame == null)
+                const SizedBox.shrink()
+              else
+                CustomPaint(painter: WallpaperPainter(frame)),
+              widget.child,
+            ],
+          ),
         ),
       ),
     );
@@ -518,6 +600,662 @@ class RenderWallpaperPatch extends RenderProxyBox {
           [for (final stop in frame.stops) stop.at],
         ),
     );
+  }
+}
+
+/// 预模糊壁纸纹理（POC，opt-in）。
+///
+/// 现有实现是「每个玻璃面一个 `BackdropFilter.grouped`，每帧实时高斯」：切页动画、
+/// 长列表滚动时 GPU 要重复多次背景捕获 + 高斯 pass，很难稳到 120fps。这里换成
+/// BiliPai / Haze 的模型：**一次**捕获背景 → 生成一张降采样的模糊壁纸纹理 →
+/// 各玻璃面按自己的全局位置从纹理上采样对应切片（没有 filter、没有背景捕获）。
+///
+/// 关键设计：
+/// * **按需生成**：只有 [WallpaperBlurPatch] 出现时（它在 `didChangeDependencies`
+///   里 `retain()` 本对象）才生成 `ui.Image`；没有消费者时这里只做几次 key 比较，
+///   不分配内存、不跑 GPU，因此默认行为与占用完全不变。
+/// * **异步**：`Picture.toImage` 异步完成，绝不阻塞首帧；未就绪时消费者拿到的
+///   `texture == null`（由调用方决定 fallback）。
+/// * **降采样**：[resolution] 相对设备像素再缩到 0.5x —— 模糊本身已抹掉高频细节，
+///   纹理内存/采样带宽直接降到 1/4。
+class WallpaperBlurTexture extends ChangeNotifier {
+  /// 相对「设备像素」的降采样率（0.5 → 面积 1/4）。
+  static const double resolution = 0.5;
+
+  /// 纹理像素总数上限（约 16MB RGBA），防止超宽屏/桌面大窗口失控。
+  static const int maxPixels = 4000000;
+
+  /// sigma/尺寸连续变化（拖动滑块、拖动窗口）时的去抖窗口。
+  static const Duration debounce = Duration(milliseconds: 120);
+
+  ui.Image? _image;
+  Rect _backdropRect = Rect.zero;
+  double _scale = 0;
+  int _generation = 0;
+
+  /// 需求计数：>0 才允许生成纹理。
+  int _demand = 0;
+
+  /// 生成任务的单调票号，用于丢弃过期的异步结果。
+  int _ticket = 0;
+  Timer? _timer;
+  bool _disposed = false;
+
+  /// 已生成/待生成请求的快照。
+  ui.Image? _source;
+  Offset _focus = Offset.zero;
+  Color _page = const Color(0x00000000);
+  List<WallpaperStop> _stops = const <WallpaperStop>[];
+  Size _size = Size.zero;
+  double _requestedSigma = 0;
+  double _requestedScale = 0;
+  bool _dirty = false;
+
+  /// 待回收的 `ui.Image`：延迟到帧末再 dispose，避免与当帧绘制竞争。
+  final List<ui.Image> _retired = <ui.Image>[];
+  bool _retireScheduled = false;
+
+  /// 当前可用的预模糊纹理；null 表示未就绪（或没有壁纸/没有模糊）。
+  ui.Image? get image => _image;
+
+  /// 纹理覆盖的 backdrop 逻辑矩形（通常是 `Offset.zero & backdrop.size`）。
+  Rect get backdropRect => _backdropRect;
+
+  /// 纹理像素 / 逻辑像素（用于把全局位置换算成纹理坐标）。
+  double get scale => _scale;
+
+  /// 纹理代次，每成功生成一张 +1（消费者可据此刷新）。
+  int get generation => _generation;
+
+  /// 是否已就绪。
+  bool get isReady => _image != null;
+
+  /// 当前需求数（[WallpaperBlurPatch] 的数量）。
+  @visibleForTesting
+  int get demand => _demand;
+
+  /// 计算纹理像素/逻辑像素的缩放比（含降采样与像素上限收敛）。
+  static double scaleFor(Size size, double devicePixelRatio) {
+    if (size.width <= 0 || size.height <= 0) return 0;
+    final ratio = devicePixelRatio > 0 ? devicePixelRatio : 1.0;
+    var scale = ratio * resolution;
+    final pixels = size.width * size.height * scale * scale;
+    if (pixels > maxPixels) scale *= math.sqrt(maxPixels / pixels);
+    return scale;
+  }
+
+  /// 声明一个消费者（由 [WallpaperBlurPatch] 在 `didChangeDependencies` 调用）。
+  void retain() {
+    if (_disposed) return;
+    _demand++;
+    if (_demand == 1) {
+      // 首个消费者到来时还没纹理（请求可能早于消费者登记），补一次生成。
+      if (_source != null && _image == null) _dirty = true;
+      _schedule();
+    }
+  }
+
+  /// 释放一个消费者（由 [WallpaperBlurPatch] 在 `dispose` 调用）。
+  ///
+  /// 已生成的纹理保留到下一次配置变化或本对象 dispose：避免「页面被 LRU 回收 →
+  /// retain/release 抖动 → 反复重建纹理」，也让重新进入的页面立刻有纹理可用。
+  void release() {
+    if (_disposed) return;
+    if (_demand > 0) _demand--;
+    if (_demand == 0) {
+      _timer?.cancel();
+      _timer = null;
+    }
+  }
+
+  /// 同步最新配置（每次 backdrop build 调用，必须足够廉价且**不触发通知**）。
+  ///
+  /// [source] 为 null 或 [sigma] <= 0 时表示当前不需要纹理（无壁纸/卡片不透明），
+  /// 直接释放已有纹理并让消费者拿到 null。
+  void request({
+    required ui.Image? source,
+    required Offset focus,
+    required Color page,
+    required List<WallpaperStop> stops,
+    required Size size,
+    required double sigma,
+    required double devicePixelRatio,
+  }) {
+    if (_disposed) return;
+    final scale = scaleFor(size, devicePixelRatio);
+    if (source == null || sigma <= 0 || scale <= 0) {
+      _releaseSource();
+      return;
+    }
+    if (identical(_source, source) &&
+        _focus == focus &&
+        _page == page &&
+        _size == size &&
+        _requestedSigma == sigma &&
+        _requestedScale == scale &&
+        _stops.length == stops.length) {
+      return;
+    }
+    final previous = _source;
+    _source = source.clone();
+    _retire(previous);
+    _focus = focus;
+    _page = page;
+    _stops = stops;
+    _size = size;
+    _requestedSigma = sigma;
+    _requestedScale = scale;
+    _dirty = true;
+    _schedule();
+  }
+
+  /// 不需要纹理了：立即作废（本帧 build 里随后创建的新 [WallpaperBlurScope]
+  /// 会把 `texture == null` 下发给消费者，因此这里不需要 [notifyListeners]）。
+  void _releaseSource() {
+    if (_source == null && _image == null && !_dirty) return;
+    final source = _source;
+    final image = _image;
+    _source = null;
+    _image = null;
+    _scale = 0;
+    _backdropRect = Rect.zero;
+    _dirty = false;
+    _timer?.cancel();
+    _timer = null;
+    _ticket++;
+    _retire(source);
+    _retire(image);
+  }
+
+  void _schedule() {
+    if (_disposed || _demand <= 0 || !_dirty || _source == null) return;
+    if (_requestedSigma <= 0 || _requestedScale <= 0) return;
+    _timer?.cancel();
+    // 冷启动立刻生成（不在首屏多等一个去抖窗口），热更新才走去抖。
+    final delay = _image == null ? Duration.zero : debounce;
+    _timer = Timer(delay, () {
+      _timer = null;
+      unawaited(_generate());
+    });
+  }
+
+  Future<void> _generate() async {
+    final source = _source;
+    if (_disposed || _demand <= 0 || !_dirty || source == null) return;
+    final request = (
+      source: source,
+      focus: _focus,
+      page: _page,
+      stops: _stops,
+      size: _size,
+      sigma: _requestedSigma,
+      scale: _requestedScale,
+    );
+    _dirty = false;
+    final ticket = ++_ticket;
+    ui.Image? next;
+    try {
+      next = await _render(request);
+    } catch (error, stack) {
+      // 生成失败（例如源图已被释放）时保持未就绪，下次配置变化再试。
+      debugPrint('WallpaperBlurTexture: render failed: $error\n$stack');
+    }
+    if (next == null) {
+      _dirty = true;
+      return;
+    }
+    if (_disposed || ticket != _ticket) {
+      next.dispose();
+      return;
+    }
+    _retire(_image);
+    _image = next;
+    _scale = request.scale;
+    _backdropRect = Offset.zero & request.size;
+    _generation++;
+    notifyListeners();
+  }
+
+  /// 把壁纸帧按 [WallpaperBlurTexture.resolution] 降采样后一次性高斯成纹理。
+  ///
+  /// 用 `saveLayer(Paint..imageFilter = blur)` 而不是 `Paint.imageFilter`，因为
+  /// `saveLayer + imageFilter` 是 Flutter/Impeller 上唯一保证被支持的「模糊一块
+  /// 绘制内容」路径（`ImageFiltered` 就是它）；`TileMode.clamp` 让纹理边缘以
+  /// 最外圈像素延伸，不会出现模糊暗角。
+  Future<ui.Image> _render(_BlurRequest request) async {
+    final scale = request.scale;
+    final width = math.max(1, (request.size.width * scale).round());
+    final height = math.max(1, (request.size.height * scale).round());
+    final bounds = Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble());
+    final sigma = (request.sigma * scale).clamp(0.0, 200.0);
+    final imageSize = Size(
+      request.source.width.toDouble(),
+      request.source.height.toDouble(),
+    );
+    final source = wallpaperSourceRect(imageSize, request.size, request.focus);
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder, bounds);
+    if (sigma > 0) {
+      canvas.saveLayer(
+        bounds,
+        Paint()
+          ..imageFilter = ui.ImageFilter.blur(
+            sigmaX: sigma,
+            sigmaY: sigma,
+            tileMode: ui.TileMode.clamp,
+          ),
+      );
+    }
+    canvas.drawImageRect(
+      request.source,
+      source,
+      bounds,
+      Paint()..filterQuality = FilterQuality.medium,
+    );
+    if (sigma > 0) canvas.restore();
+    // 纹理里也带上 stops 纵向渐变（画在壁纸之上，与 WallpaperPainter /
+    // WallpaperPatch 的层叠一致）：本身是平滑斜坡，不需要再模糊。
+    final stops = request.stops;
+    if (stops.isNotEmpty) {
+      canvas.drawRect(
+        bounds,
+        Paint()
+          ..shader = ui.Gradient.linear(
+            bounds.topLeft,
+            bounds.bottomLeft,
+            [
+              for (final stop in stops)
+                request.page.withValues(alpha: stop.alpha),
+            ],
+            [for (final stop in stops) stop.at],
+          ),
+      );
+    }
+    final picture = recorder.endRecording();
+    try {
+      return await picture.toImage(width, height);
+    } finally {
+      picture.dispose();
+    }
+  }
+
+  /// 延迟到帧末回收：当帧可能仍有用旧纹理绘制的 display list 在队列里。
+  void _retire(ui.Image? image) {
+    if (image == null) return;
+    _retired.add(image);
+    if (_retireScheduled) return;
+    _retireScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _retireScheduled = false;
+      if (_disposed) return;
+      for (final image in _retired) {
+        image.dispose();
+      }
+      _retired.clear();
+    });
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _timer?.cancel();
+    _timer = null;
+    final images = <ui.Image>[..._retired, ?_image, ?_source];
+    _retired.clear();
+    _image = null;
+    _source = null;
+    for (final image in images) {
+      image.dispose();
+    }
+    super.dispose();
+  }
+}
+
+typedef _BlurRequest = ({
+  ui.Image source,
+  Offset focus,
+  Color page,
+  List<WallpaperStop> stops,
+  Size size,
+  double sigma,
+  double scale,
+});
+
+/// 把预模糊纹理下发给子树（由 [WallpaperBackdrop] 创建）。
+///
+/// 除纹理本身外还带 [box]（backdrop 的 RenderBox getter）与 [backdropRect]，
+/// 让 [RenderWallpaperBlurPatch] 能用与 [RenderWallpaperPatch] 完全相同的
+/// `localToGlobal(ancestor: backdrop)` 逻辑把「卡片全局位置」映射成纹理坐标。
+class WallpaperBlurScope extends InheritedWidget {
+  /// 纹理控制器：消费者通过它 `retain()`/`release()` 登记需求。
+  final WallpaperBlurTexture source;
+
+  /// 预模糊纹理；未就绪为 null。
+  final ui.Image? texture;
+
+  /// 纹理覆盖的 backdrop 逻辑矩形。
+  final Rect backdropRect;
+
+  /// 纹理像素 / 逻辑像素。
+  final double scale;
+
+  /// 纹理代次。
+  final int generation;
+
+  /// backdrop 的 RenderBox getter。
+  final ValueGetter<RenderBox?> box;
+
+  const WallpaperBlurScope({
+    super.key,
+    required this.source,
+    required this.texture,
+    required this.backdropRect,
+    required this.scale,
+    required this.generation,
+    required this.box,
+    required super.child,
+  });
+
+  static WallpaperBlurScope? of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<WallpaperBlurScope>();
+
+  @override
+  bool updateShouldNotify(WallpaperBlurScope oldWidget) =>
+      oldWidget.source != source ||
+      oldWidget.texture != texture ||
+      oldWidget.generation != generation ||
+      oldWidget.scale != scale ||
+      oldWidget.backdropRect != backdropRect ||
+      oldWidget.box != box;
+}
+
+/// 从预模糊纹理上采样「与本组件全局位置对齐」的切片（**不创建 BackdropFilter**）。
+///
+/// 与 [WallpaperPatch] 的区别：后者铺清晰壁纸、由外层 filter 模糊；本组件直接
+/// 铺「已经模糊好的」壁纸切片，因此是一个纯 `drawImageRect`，切页/滚动时不产生
+/// 任何背景捕获与高斯 pass。
+///
+/// [sigma] > 0 时的行为：
+/// * 纹理已就绪 → 只用纹理（零 filter）。
+/// * 纹理未就绪 / 没有 [WallpaperBlurScope] → 暂时退化为实时
+///   `BackdropFilter.grouped`，保证暖机阶段观感不塌；纹就绪后自动切走。
+/// * [sigma] == 0 → 未就绪时保持全透明（由调用方决定兜底）。
+class WallpaperBlurPatch extends StatefulWidget {
+  /// 圆角半径（只裁剪本组件自己绘制的纹理，不裁剪 child）。
+  final double radius;
+
+  /// 预热阶段的实时模糊 sigma（0 表示未就绪时透明）。
+  final double sigma;
+
+  /// 叠在模糊切片之上的内容（半透底色/边框/卡片内容）。
+  final Widget? child;
+
+  const WallpaperBlurPatch({
+    super.key,
+    required this.radius,
+    this.sigma = 0,
+    this.child,
+  });
+
+  @override
+  State<WallpaperBlurPatch> createState() => _WallpaperBlurPatchState();
+}
+
+class _WallpaperBlurPatchState extends State<WallpaperBlurPatch> {
+  WallpaperBlurTexture? _source;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _bind(WallpaperBlurScope.of(context)?.source);
+  }
+
+  void _bind(WallpaperBlurTexture? next) {
+    if (identical(next, _source)) return;
+    _source?.release();
+    _source = next;
+    next?.retain();
+  }
+
+  @override
+  void dispose() {
+    _source?.release();
+    _source = null;
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scope = WallpaperBlurScope.of(context);
+    // WallpaperGate(isEnabled: false) 会把 frame 置空：此时不该出现壁纸模糊。
+    final isEnabled = _WallpaperSurface.of(context)?.frame != null;
+    final child = widget.child ?? const SizedBox.shrink();
+    final texture = scope?.texture;
+    if (!isEnabled) return child;
+    if (texture != null && scope != null && scope.scale > 0) {
+      return _WallpaperBlurTexturePatch(
+        texture: texture,
+        covered: scope.backdropRect,
+        scale: scope.scale,
+        box: scope.box,
+        radius: widget.radius,
+        child: child,
+      );
+    }
+    if (widget.sigma > 0) {
+      // 暖机兜底：与改动前的实时模糊等价。
+      return ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(widget.radius),
+        child: BackdropFilter.grouped(
+          filter: ui.ImageFilter.blur(
+            sigmaX: widget.sigma,
+            sigmaY: widget.sigma,
+            tileMode: ui.TileMode.mirror,
+          ),
+          child: child,
+        ),
+      );
+    }
+    // 未就绪 → 透明（child 照常绘制半透底色）。
+    return child;
+  }
+}
+
+class _WallpaperBlurTexturePatch extends SingleChildRenderObjectWidget {
+  final ui.Image texture;
+  final Rect covered;
+  final double scale;
+  final ValueGetter<RenderBox?> box;
+  final double radius;
+
+  const _WallpaperBlurTexturePatch({
+    required this.texture,
+    required this.covered,
+    required this.scale,
+    required this.box,
+    required this.radius,
+    super.child,
+  });
+
+  @override
+  RenderObject createRenderObject(BuildContext context) {
+    return RenderWallpaperBlurPatch()
+      ..texture = texture
+      ..covered = covered
+      ..scale = scale
+      ..box = box
+      ..radius = radius;
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    RenderWallpaperBlurPatch renderObject,
+  ) {
+    renderObject
+      ..texture = texture
+      ..covered = covered
+      ..scale = scale
+      ..box = box
+      ..radius = radius;
+  }
+}
+
+/// 活动中的模糊切片。[SchedulerBinding] 没有「移除常驻帧回调」的接口，因此
+/// 全局只注册**一条**帧回调，由它遍历这里登记的切片（通常只有几个）。
+final Set<RenderWallpaperBlurPatch> _activeBlurPatches =
+    <RenderWallpaperBlurPatch>{};
+bool _blurFrameCallbackRegistered = false;
+
+void _handleBlurPatchFrame(Duration timeStamp) {
+  if (_activeBlurPatches.isEmpty) return;
+  for (final patch in _activeBlurPatches.toList(growable: false)) {
+    patch._checkMoved();
+  }
+}
+
+/// 把 [texture] 中与自身全局位置对应的区域 1:1 画在自己的圆角区域下。
+///
+/// 坐标换算与 [RenderWallpaperPatch] 完全一致：
+/// `origin = localToGlobal(Offset.zero, ancestor: backdrop)`，本组件在 backdrop
+/// 坐标系里的矩形 = `(offset - origin) & size`；把纹理覆盖区 [covered] 也平移到
+/// 画布坐标系后两者求交，交集 * [scale] 即纹理像素坐标（1:1，不缩放不拉伸）。
+///
+/// 另外用每帧的 `localToGlobal` 变化检测「本组件被移动但没有被重绘」（典型场景：
+/// 列表项是 RepaintBoundary，滚动/翻页时只平移图层不重绘），此时主动
+/// `markNeedsPaint()`，保证模糊切片始终跟随卡片在壁纸上的真实位置。
+class RenderWallpaperBlurPatch extends RenderProxyBox {
+  ui.Image? _texture;
+  Rect _covered = Rect.zero;
+  double _scale = 0;
+  ValueGetter<RenderBox?>? _box;
+  double _radius = 0;
+  Offset? _paintedOrigin;
+
+  set texture(ui.Image? value) {
+    if (identical(_texture, value)) return;
+    _texture = value;
+    markNeedsPaint();
+  }
+
+  set covered(Rect value) {
+    if (_covered == value) return;
+    _covered = value;
+    markNeedsPaint();
+  }
+
+  set scale(double value) {
+    if (_scale == value) return;
+    _scale = value;
+    markNeedsPaint();
+  }
+
+  set box(ValueGetter<RenderBox?>? value) {
+    if (_box == value) return;
+    _box = value;
+    markNeedsPaint();
+  }
+
+  set radius(double value) {
+    if (_radius == value) return;
+    _radius = value;
+    markNeedsPaint();
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _activeBlurPatches.add(this);
+    if (!_blurFrameCallbackRegistered) {
+      _blurFrameCallbackRegistered = true;
+      SchedulerBinding.instance.addPersistentFrameCallback(
+        _handleBlurPatchFrame,
+      );
+    }
+  }
+
+  @override
+  void detach() {
+    _activeBlurPatches.remove(this);
+    _paintedOrigin = null;
+    super.detach();
+  }
+
+  /// 仅在有帧时执行：位置变了才要求重绘，不会自激出空帧。
+  void _checkMoved() {
+    if (!attached || !hasSize) return;
+    final backdrop = _box?.call();
+    if (backdrop == null || !backdrop.hasSize) return;
+    if (localToGlobal(Offset.zero, ancestor: backdrop) == _paintedOrigin) {
+      return;
+    }
+    markNeedsPaint();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    _paintTexture(context.canvas, offset);
+    super.paint(context, offset);
+  }
+
+  void _paintTexture(Canvas canvas, Offset offset) {
+    final texture = _texture;
+    final backdrop = _box?.call();
+    final scale = _scale;
+    if (texture == null || backdrop == null || !backdrop.hasSize) return;
+    if (scale <= 0 || size.isEmpty) return;
+    final origin = localToGlobal(Offset.zero, ancestor: backdrop);
+    _paintedOrigin = origin;
+    // 画布坐标系 = backdrop 坐标系平移 (offset - origin)。
+    final shift = offset - origin;
+    final patchRect = shift & size;
+    final coveredRect = _covered.shift(shift);
+    final visible = patchRect.intersect(coveredRect);
+    if (visible.isEmpty) return;
+    final textureRect = Rect.fromLTWH(
+      0,
+      0,
+      texture.width.toDouble(),
+      texture.height.toDouble(),
+    );
+    var source = Rect.fromLTRB(
+      (visible.left - coveredRect.left) * scale,
+      (visible.top - coveredRect.top) * scale,
+      (visible.right - coveredRect.left) * scale,
+      (visible.bottom - coveredRect.top) * scale,
+    );
+    var target = visible;
+    if (source.left < textureRect.left ||
+        source.top < textureRect.top ||
+        source.right > textureRect.right ||
+        source.bottom > textureRect.bottom) {
+      // 只可能出现在纹理边缘的浮点误差上：同步收缩 src/dst 保持 1:1 对齐。
+      final clipped = source.intersect(textureRect);
+      if (clipped.isEmpty) return;
+      target = Rect.fromLTRB(
+        target.left + (clipped.left - source.left) / scale,
+        target.top + (clipped.top - source.top) / scale,
+        target.right - (source.right - clipped.right) / scale,
+        target.bottom - (source.bottom - clipped.bottom) / scale,
+      );
+      source = clipped;
+    }
+    canvas
+      ..save()
+      ..clipRSuperellipse(
+        RSuperellipse.fromRectAndRadius(
+          offset & size,
+          Radius.circular(_radius),
+        ),
+      )
+      ..drawImageRect(
+        texture,
+        source,
+        target,
+        // 纹理本身已模糊，双线性上采样足够；low 比 medium 便宜（不建 mipmap）。
+        Paint()..filterQuality = FilterQuality.low,
+      )
+      ..restore();
   }
 }
 
