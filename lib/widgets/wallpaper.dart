@@ -651,9 +651,34 @@ class WallpaperBlurTexture extends ChangeNotifier {
   /// sigma/尺寸连续变化（拖动滑块、拖动窗口）时的去抖窗口。
   static const Duration debounce = Duration(milliseconds: 120);
 
-  /// 冷启动延后生成时长：首帧画完后至少等这么久再生成纹理，
-  /// 避免启动阶段与首屏/引擎初始化抢光栅线程与显存。
-  static const Duration startupDelay = Duration(milliseconds: 300);
+  /// 冷启动延后生成时长（参考 BiliPai `AppStartupOrchestrator` 的
+  /// 「AFTER_FIRST_INTERACTIVE + MAIN_IDLE/MAIN_DELAYED」）：首帧画完后
+  /// **至少等 900ms**，并且要等主线程真正空闲（无动画 / 滚动 / 触摸）才生成纹理，
+  /// 避免与首屏、引擎初始化、切页动画抢光栅线程与显存。
+  static const Duration startupDelay = Duration(milliseconds: 900);
+
+  /// 「等主线程空闲」的重试间隔。
+  static const Duration _idleRetryDelay = Duration(milliseconds: 200);
+
+  /// 等空闲的硬上限：用户一直滚动/动画时最多再等这么久就强制生成，
+  /// 保证纹理最终一定出现（期间仍由 grouped 实时模糊兜底，观感不受影响）。
+  static const Duration _maxIdleWait = Duration(seconds: 20);
+
+  /// 单调时钟：仅用于 idle 等待的截止判定。
+  static final Stopwatch _clock = Stopwatch()..start();
+  static int get _nowMs => _clock.elapsedMilliseconds;
+
+  /// 主线程此刻是否「忙」。
+  ///
+  /// 一次性覆盖所有会抢 GPU 的活动：帧内/有帧待画（拖拽时每个 pointer move
+  /// 都会排新帧）、活跃 Ticker（fling、overscroll spring-back、PageView /
+  /// TabBarView 切页动画、InkWell 水波纹）。空闲时才允许开始生成。
+  static bool get _mainThreadBusy {
+    final binding = SchedulerBinding.instance;
+    return binding.schedulerPhase != SchedulerPhase.idle ||
+        binding.hasScheduledFrame ||
+        binding.transientCallbackCount > 0;
+  }
 
   ui.Image? _image;
   Rect _backdropRect = Rect.zero;
@@ -855,10 +880,8 @@ class WallpaperBlurTexture extends ChangeNotifier {
     _scheduleStartup();
   }
 
-  /// **冷启动 / 首次就绪**：先查磁盘缓存，未命中再延后生成。
-  ///
-  /// 命中缓存只需「读文件 + 解码 PNG」（不跑高斯），比生成便宜一个数量级，
-  /// 因此可以尽早换上（仍放在首帧之后的 post-frame，避免挡住首帧）。
+  /// **冷启动 / 首次就绪**：先查磁盘缓存（命中立刻换，解码便宜），
+  /// 未命中再走「至少 900ms + 等主线程空闲」的延后生成。
   void _scheduleStartup() {
     if (_startupPending || _timer != null) return;
     _startupPending = true;
@@ -870,21 +893,43 @@ class WallpaperBlurTexture extends ChangeNotifier {
     });
   }
 
-  /// 先尝试磁盘缓存；未命中再按 [generateDelay] 延后生成（冷启动 300ms、热更新 0）。
+  /// 先尝试磁盘缓存；未命中再按 [generateDelay] 延后生成（冷启动 900ms、热更新 0）。
   Future<void> _loadCacheThenMaybeGenerate({
     Duration generateDelay = startupDelay,
   }) async {
+    // 命中缓存：只读文件 + 解码（不跑高斯），不等 idle，尽量早点换上。
     if (await _tryLoadFromCache()) return;
     if (_disposed || _demand <= 0 || !_dirty || _source == null) return;
     if (generateDelay <= Duration.zero) {
+      // 热更新（改 sigma / 换壁纸 / 尺寸变化）：去抖后直接生成，
+      // 否则用户连续调整时可能一直等不到空闲而看不到效果。
       await _generate();
       return;
     }
+    _awaitIdleThenGenerate();
+  }
+
+  /// 冷启动：至少等 [startupDelay] 之后，再等主线程空闲（无动画/滚动/触摸）
+  /// 才生成；每 [_idleRetryDelay] 复查一次，[startupDelay] + [_maxIdleWait]
+  /// 之后强制生成，保证最终一定出纹理。
+  void _awaitIdleThenGenerate() {
     _timer?.cancel();
-    _timer = Timer(generateDelay, () {
-      _timer = null;
-      unawaited(_generate());
-    });
+    final deadline =
+        _nowMs + startupDelay.inMilliseconds + _maxIdleWait.inMilliseconds;
+    void attempt() {
+      if (_disposed || _demand <= 0 || !_dirty || _source == null) {
+        _timer = null;
+        return;
+      }
+      if (_nowMs >= deadline || !_mainThreadBusy) {
+        _timer = null;
+        unawaited(_generate());
+        return;
+      }
+      _timer = Timer(_idleRetryDelay, attempt);
+    }
+
+    _timer = Timer(startupDelay, attempt);
   }
 
   /// 命中磁盘缓存 → 解码成 `ui.Image` 直接换上（不跑高斯）。
