@@ -773,18 +773,29 @@ class Wallpaper extends _$Wallpaper {
       scale: reduced ? _reducedScale : 1,
     );
     final isChanged = spec != _spec;
-    if (isChanged) _replace(spec, await _prepare(spec));
     // 每次 layout 前都重新 stat 取壁纸文件指纹（路径 + modified + size）：
-    // 同一路径的文件被覆盖、但 spec 没变（spec 只含 path/bounds/blur/saturation/crop/focus）
-    // 时，也要让 `cacheKey` 失效，避免命中旧纹理。stat 只是 1 次系统调用，
-    // 相对 layoutWallpaper 的逐像素采样本就可忽略。
-    // 读不到 stat 时退回 `(path, 0, 0)`（清理侧只校验文件存在）。
-    _sourceInfo = await _sourceInfoOf(spec.path);
+    // 同一路径的文件被覆盖、而 spec 没变（spec 只含 path/bounds/blur/saturation/
+    // crop/focus）时，既要重载壁纸本体（否则页面还是旧图），也要让 cacheKey 失效
+    // （否则会用旧图生成纹理并写成新 key 的缓存）。stat 只是 1 次系统调用。
+    final source = await _sourceInfoOf(spec.path);
+    // mtime/size 为 0 表示这次没 stat 成功：此时只比 path，避免每次 render 都判变化。
+    final sourceChanged =
+        source.path != _sourceInfo.path ||
+        (source.modifiedMs != 0 &&
+            source.modifiedMs != _sourceInfo.modifiedMs) ||
+        (source.size != 0 && source.size != _sourceInfo.size);
+    if (isChanged || sourceChanged) {
+      // 用 _replace 保证新图就绪后按帧末 dispose 旧图（壁纸本体与纹理一起更新）。
+      _replace(spec, await _prepare(spec));
+      _sourceInfo = source;
+    }
     final picture = _picture;
     state = picture == null
         ? null
         : layoutWallpaper(picture, request, source: _sourceInfo);
-    if (reduced && isChanged) SchedulerBinding.instance.scheduleForcedFrame();
+    if (reduced && (isChanged || sourceChanged)) {
+      SchedulerBinding.instance.scheduleForcedFrame();
+    }
   }
 
   /// 壁纸文件指纹：`(path, modifiedMs, size)`。读不到 stat 时 mtime/size 记 0。
