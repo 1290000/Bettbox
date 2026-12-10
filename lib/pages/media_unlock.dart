@@ -302,8 +302,10 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
         ? context.colorScheme.surfaceContainerLowest
         : context.colorScheme.surfaceContainerHigh;
     final borderRadius = BorderRadius.circular(20);
+    // margin 必须放在模糊裁剪之外：Container 的尺寸包含 margin，
+    // 若把 Clip/BackdropFilter 套在带 margin 的 Container 上，模糊会溢出到
+    // 卡片四周留白、圆角也会落在 margin 外框角上（与 CommonCard 不一致）。
     final card = Container(
-      margin: const EdgeInsets.fromLTRB(16, 12, 16, 8),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
       decoration: BoxDecoration(
         color: translucency != null
@@ -354,7 +356,10 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
       ),
     );
 
-    return _withCardBlur(context, card, borderRadius);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+      child: _withCardBlur(context, card, borderRadius),
+    );
   }
 
   Widget _buildSummaryItem(String label, String value, Color color) {
@@ -434,8 +439,9 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
         : context.colorScheme.surfaceContainerHigh;
     final borderRadius = BorderRadius.circular(16);
 
+    // margin 放到模糊裁剪之外（见 _buildSummaryCard 同样处理），
+    // 保证 clip/blur 恰好等于卡片矩形。
     final card = Container(
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       decoration: BoxDecoration(
         color: translucency != null
@@ -636,7 +642,10 @@ class _MediaUnlockPageState extends ConsumerState<MediaUnlockPage>
     // 重绘边界取真实壁纸，无需清滚动缓存，也不会打断列表项的独立重绘。
     return RepaintBoundary(
       key: ValueKey(platform),
-      child: _withCardBlur(context, card, borderRadius),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        child: _withCardBlur(context, card, borderRadius),
+      ),
     );
   }
 
